@@ -28,18 +28,22 @@ public enum EditorMath {
     static func clamp(_ value: Int64, _ low: Int64, _ high: Int64) -> Int64 { min(max(value, low), high) }
 
     public static func newDraft(ranges: [EditableCut], durationMs: Int64, gameWindow: TimeRange? = nil,
-                                sourceRevision: String = UUID().uuidString) -> EditorDraft {
+                                sourceRevision: String = UUID().uuidString, preserveRangeIds: Bool = false) -> EditorDraft {
         let window = gameWindow ?? TimeRange(startMs: 0, endMs: durationMs)
         var draft = EditorDraft(sourceRevision: sourceRevision)
         draft.cuts = ranges.compactMap { range -> EditableCut? in
             let start = clamp(range.coreStartMs, window.startMs, window.endMs)
             let end = clamp(range.coreEndMs, window.startMs, window.endMs)
             guard end > start else { return nil }
-            return EditableCut(id: "", coreStartMs: start, coreEndMs: end,
+            return EditableCut(id: preserveRangeIds ? range.id : "", coreStartMs: start, coreEndMs: end,
                                keepStartMs: max(window.startMs, start - defaultPaddingMs),
                                keepEndMs: min(window.endMs, end + defaultPaddingMs),
                                confidence: min(max(range.confidence, 0), 1), agreement: range.agreement)
-        }.enumerated().map { index, cut in var cut = cut; cut.id = String(format: "R%03d", index + 1); return cut }
+        }.enumerated().map { index, cut in
+            var cut = cut
+            if !preserveRangeIds { cut.id = String(format: "R%03d", index + 1) }
+            return cut
+        }
         if window.startMs > 0 { draft.ignoredIntervals.append(.init(id: "G001", startMs: 0, endMs: window.startMs, reason: "outside-game-window")) }
         if window.endMs < durationMs { draft.ignoredIntervals.append(.init(id: "G002", startMs: window.endMs, endMs: durationMs, reason: "outside-game-window")) }
         return draft
@@ -51,7 +55,6 @@ public enum EditorMath {
         let window = gameWindow ?? TimeRange(startMs: 0, endMs: durationMs)
         result.beforePaddingMs = clamp(beforeMs, 0, 10_000); result.afterPaddingMs = clamp(afterMs, 0, 10_000)
         result.cuts = draft.cuts.map { cut in
-            guard cut.origin == .inferred else { return cut }
             var cut = cut
             cut.keepStartMs = max(window.startMs, cut.coreStartMs - result.beforePaddingMs)
             cut.keepEndMs = min(window.endMs, cut.coreEndMs + result.afterPaddingMs)
@@ -94,27 +97,25 @@ public enum EditorMath {
                             endMs: clamp(valueMs, cut.coreStartMs + minimumMarkMs, maximumMs),
                             bounds: .init(startMs: cut.keepStartMs, endMs: maximumMs))
     }
-    /// Outer handles change export padding. Manual ranges have no separate padding, so their core follows.
+    /// Outer handles change export padding without moving the rally's play markers.
     public static func setKeepBoundary(_ draft: EditorDraft, cutId: String, valueMs: Int64, isStart: Bool, bounds: TimeRange) -> EditorDraft {
         guard let index = draft.cuts.firstIndex(where: { $0.id == cutId }) else { return draft }
         var result = draft; var cut = draft.cuts[index]
         if isStart {
-            let maximum = cut.origin == .manual ? cut.keepEndMs - minimumMarkMs : cut.coreStartMs
+            let maximum = cut.coreStartMs
             guard maximum >= bounds.startMs else { return draft }
             cut.keepStartMs = clamp(valueMs, bounds.startMs, maximum)
-            if cut.origin == .manual { cut.coreStartMs = cut.keepStartMs }
         } else {
-            let minimum = cut.origin == .manual ? cut.keepStartMs + minimumMarkMs : cut.coreEndMs
+            let minimum = cut.coreEndMs
             guard minimum <= bounds.endMs else { return draft }
             cut.keepEndMs = clamp(valueMs, minimum, bounds.endMs)
-            if cut.origin == .manual { cut.coreEndMs = cut.keepEndMs }
         }
         if cut != draft.cuts[index] { result.cuts[index] = cut; result.userTouchedCutIds.insert(cutId) }
         return alignRallyServeMarkers(result)
     }
     public static func resetExtraTime(_ draft: EditorDraft, cutIds: Set<String>, bounds: TimeRange) -> EditorDraft {
         var result = draft
-        for index in result.cuts.indices where cutIds.contains(result.cuts[index].id) && result.cuts[index].origin == .inferred {
+        for index in result.cuts.indices where cutIds.contains(result.cuts[index].id) {
             let original = result.cuts[index]
             result.cuts[index].keepStartMs = max(bounds.startMs, original.coreStartMs - draft.beforePaddingMs)
             result.cuts[index].keepEndMs = min(bounds.endMs, original.coreEndMs + draft.afterPaddingMs)
@@ -130,16 +131,24 @@ public enum EditorMath {
         return result
     }
     public static func splitCut(_ draft: EditorDraft, cutId: String, positionMs: Int64,
-                                bounds: TimeRange) -> EditorDraft? {
+                                bounds: TimeRange, groupCutIds: Set<String>? = nil) -> EditorDraft? {
         guard let i = draft.cuts.firstIndex(where: { $0.id == cutId }) else { return nil }
         let cut = draft.cuts[i]
         guard positionMs >= cut.coreStartMs + minimumMarkMs, positionMs <= cut.coreEndMs - minimumMarkMs else { return nil }
         var result = draft; var left = cut; var right = cut
+        let leftGroup = "split:" + UUID().uuidString, rightGroup = "split:" + UUID().uuidString
+        let members = cut.editableGroupId.map { token in Set(draft.cuts.filter { $0.editableGroupId == token }.map(\.id)) } ??
+            (groupCutIds ?? [cutId])
+        for index in result.cuts.indices where members.contains(result.cuts[index].id) {
+            result.cuts[index].editableGroupId = result.cuts[index].coreStartMs < positionMs ? leftGroup : rightGroup
+        }
         left.coreEndMs = positionMs; left.keepEndMs = min(bounds.endMs, positionMs + cut.keepEndMs - cut.coreEndMs)
-        right.id = nextId(prefix: cut.origin == .inferred ? "R" : "M", ids: draft.cuts.map(\.id))
+        left.editableGroupId = leftGroup; right.editableGroupId = rightGroup
+        right.id = nextId(prefix: cut.origin == .inferred ? "R" : "M", ids: draft.cuts.map(\.id) + draft.ignoredIntervals.map(\.id))
         right.coreStartMs = positionMs; right.keepStartMs = max(bounds.startMs, positionMs - cut.coreStartMs + cut.keepStartMs)
         result.cuts[i] = left; result.cuts.insert(right, at: i + 1)
         result.userTouchedCutIds.formUnion([left.id, right.id])
+        guard (try? ExplicitRallyGroups.validate(result.cuts)) != nil else { return nil }
         return result
     }
     public static func addManual(_ draft: EditorDraft, startMs: Int64, endMs: Int64, bounds: TimeRange) -> EditorDraft {
@@ -147,7 +156,10 @@ public enum EditorMath {
         let end = clamp(max(startMs, endMs), bounds.startMs, bounds.endMs)
         guard end - start >= minimumMarkMs else { return draft }
         var result = draft
-        result.cuts.append(.init(id: nextId(prefix: "M", ids: draft.cuts.map(\.id)), coreStartMs: start, coreEndMs: end, origin: .manual))
+        result.cuts.append(.init(id: nextId(prefix: "M", ids: draft.cuts.map(\.id)),
+            coreStartMs: start, coreEndMs: end,
+            keepStartMs: max(bounds.startMs, start - draft.beforePaddingMs),
+            keepEndMs: min(bounds.endMs, end + draft.afterPaddingMs), origin: .manual))
         result.pendingManualStartMs = nil
         return result
     }
@@ -160,8 +172,18 @@ public enum EditorMath {
         return result
     }
     public static func nextId(prefix: String, ids: [String]) -> String {
-        let maximum = ids.filter { $0.hasPrefix(prefix) }.compactMap { Int($0.dropFirst(prefix.count)) }.max() ?? 0
-        return String(format: "%@%03d", prefix, maximum + 1)
+        let used = Set(ids)
+        let maximum = max(0, ids.filter { $0.hasPrefix(prefix) }.compactMap { Int($0.dropFirst(prefix.count)) }.max() ?? 0)
+        if maximum < Int.max {
+            let digits = String(maximum + 1)
+            let candidate = prefix + String(repeating: "0", count: max(0, 3 - digits.count)) + digits
+            if !used.contains(candidate) { return candidate }
+        }
+        // A retained ID can already occupy Int.max; never overflow or truncate it through %d.
+        while true {
+            let candidate = prefix + UUID().uuidString
+            if !used.contains(candidate) { return candidate }
+        }
     }
     public static func alignRallyServeMarkers(_ draft: EditorDraft) -> EditorDraft {
         guard let markers = draft.scoreTracking["serveMarkers"]?.array else { return draft }

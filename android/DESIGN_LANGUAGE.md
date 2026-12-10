@@ -1,261 +1,93 @@
 # VolleySplice Android Design Language
 
-This document extends the shared [`../DESIGN_LANGUAGE.md`](../DESIGN_LANGUAGE.md)
-for the native Android app. The root document is the source of truth for the
-product's common visual hierarchy, semantic colors, interaction states, language,
-and accessibility rules. This document describes how those rules are expressed in
-Jetpack Compose on phones, tablets, foldables, and Android desktop/freeform windows.
+Extends [`../DESIGN_LANGUAGE.md`](../DESIGN_LANGUAGE.md) for Jetpack Compose across phones, tablets, foldables, and Android desktop/freeform windows. Android is one responsive app—compact and desktop layouts edit the exact same project state and only reorganize layout and density.
 
-The Android UI is one responsive product, not separate phone and tablet products.
-Both layouts expose the same project and editing state; only their organization and
-density change.
+## Shared rules
 
-## Shared foundation
+Follow [`../DESIGN_LANGUAGE.md`](../DESIGN_LANGUAGE.md) whenever this file is silent:
 
-Apply these rules from the root design language without reinterpretation:
+- Video, score, timeline, current rally, and pending review tasks come first.
+- Always display real project state—never mock data or stale copies.
+- Use flat surfaces, thin dividers, compact labels, and restrained rounding instead of nested cards or decoration.
+- Pair every color cue with text, an icon, outline, pattern, or state label.
+- Keep destructive actions red and explicit; keep required review clearly distinct from optional cleanup.
+- Drop redundant headings, subtitles, and helper text whenever structure already explains the control.
+- Playback, final-cut ranges, Keep/Remove states, and export must match identically.
 
-- Keep video, score, timeline, current rally, and unresolved review work primary.
-- Show real project state. Counts, colors, export details, and selection must never
-  be mock data or stale copies.
-- Use structure before decoration: flat surfaces, thin rules, compact headings, and
-  restrained rounding.
-- Give color a second cue through a label, icon, outline, pattern, or explicit state.
-- Keep destructive actions explicit and red; keep unresolved review actions visibly
-  distinct from optional cleanup.
-- Use short operational labels. Remove redundant headings, subtitles, and help text
-  when the surrounding structure already explains the control.
-- Keep playback, effective final-cut ranges, Keep/Remove state, and export behavior
-  semantically identical.
+## Palette and surfaces
 
-When this document is silent, follow the root design language. When Android needs a
-platform-specific mechanic, preserve the root document's intent and use the rules
-below.
-
-## Android palette and surfaces
-
-Android uses the same semantic roles as the web editor with a slightly warmer,
-higher-contrast Compose palette:
-
-| Android token | Value | Role |
+| Token | Hex | Role |
 | --- | --- | --- |
 | Paper | `#f8f7ee` | App, column, card, and modal surface |
-| Ink | `#17382e` | Primary text, important values, active outlines |
-| Muted | `#65766f` | Supporting metadata only |
-| Green | `#2f6855` | Primary controls and retained state |
-| Acid | `#d9ee9e` | Review navigation and selected attention state |
-| Pale green / Rail | `#c8d6ca` | Rules, padding, secondary tracks, outlines |
+| Ink | `#17382e` | Primary text, values, active outlines |
+| Muted | `#65766f` | Secondary metadata only |
+| Green | `#2f6855` | Primary controls and retained footage |
+| Acid | `#d9ee9e` | Review navigation and active attention state |
+| Pale green / Rail | `#c8d6ca` | Dividers, padding, secondary tracks, outlines |
 | Orange | `#de7959` | Review-needed labels and excluded-footage actions |
 | Danger | `#b3261e` | Explicit removal and destructive actions |
 | Warning | `#e8a317` | Required review emphasis |
 
-Use the same off-white Paper surface throughout setup, review, export, and both
-sidebars. Do not introduce white card islands merely to separate sections. Rules,
-spacing, and small background-state changes should do most of that work.
+Keep the same off-white Paper surface across setup, review, export, and sidebars—don't add white card islands just to divide sections.
 
-## Responsive mode
+## Responsive breakpoints
 
-Layout is selected from the current **usable window size**, not the device model:
+Chosen strictly by **usable window size** (no device allowlist or manual tablet toggle):
 
-- `DESKTOP`: width at least `840dp` and height at least `360dp`.
-- `COMPACT`: every other window.
+- **`DESKTOP`:** width `>= 840dp` and height `>= 360dp` (wide tablets, foldables, external displays, desktop/freeform windows).
+- **`COMPACT`:** everything else (phones, narrow split-screen windows).
 
-This means the desktop layout also applies to sufficiently wide tablets, foldables,
-external displays, and Android desktop/freeform windows. A phone can enter it in a
-wide desktop window, and a tablet can fall back to compact mode in a narrow split.
-There is no separate device allowlist and no manual tablet switch.
+Recompose between modes on resize—never scale a phone layout up to fill a tablet.
 
-Recompose between modes when the window changes. Do not scale the phone layout until
-it happens to fit; rearrange the same controls into the appropriate workspace.
+## Top app shell
 
-## Shared app shell
+Ready projects share one top bar in every layout (wide editing and export views never repeat a header inside their content):
 
-Setup and ready projects use the same compact shell:
+- **Wide / landscape:** Logo, content-sized project selector (wrapping name + padding + fixed chevron, capped to fit; status lives inside the menu so it never pushes the chevron away), and adjacent `44dp` trash button on the left; `Rallies`, `Editor`, and `Export` centered; trailing right group with included clip count, total time, compact two-line review counters (cleanup/clips/serves), and Settings cog. In tight wide windows, the metric strip scrolls internally while tabs and Settings stay fixed.
+- **Very narrow portrait:** Wraps project controls and tabs into two rows inside the same bar so short names stay legible (landscape always stays single-row).
+- **Insets & height:** Applies system, cutout, and waterfall insets plus horizontal padding so controls clear curved edges in either rotation. Workspace classification uses window height *before* the bar so moving controls into the bar never collapses landscape mode.
 
-- transparent VolleySplice mark and a clearly labeled current-project selector;
-- concise stage navigation;
-- settings and project actions at the trailing edge;
-- review counters and export summary derived from the current draft;
-- thin outer rules and Paper surfaces rather than a decorative app bar.
+## Desktop and tablet workspace
 
-For ready projects on large screens, the header contains:
+Mirrors the web editor's three-column layout (flat Paper columns with horizontal rules; section toggles on heading rows; small cards only for modals, timeline tracks, or bounded focused items):
 
-1. the current-project selector;
-2. compact `Review` and `Export` tabs;
-3. `Review cleanup`, `Review clips`, and `Review serves` counters on the right;
-4. clips included and planned duration;
-5. Settings and More.
-
-Keep the Review and Export tabs narrow. Review counters sit immediately to the left
-of the clips-included summary so unresolved work is visible without taking vertical
-space. Do not add subtitles beneath the primary header items.
-
-## Desktop and tablet review workspace
-
-The large-screen editor mirrors the production web app's information architecture:
-
-| Area | Contents |
+| Pane | Contents |
 | --- | --- |
-| Left | Score tracking, serve and side-switch markers, point timeline, team names and scores, selected serve, clip register |
-| Center | Resizable video player, one-row transport, two-row whole-game timeline, timeline legend |
-| Right | Current rally, Keep/Remove and trim controls, missed/extra-footage tools, left-out footage, final-cut playback, render controls |
+| Left (`292dp` default, `180–520dp`) | Score tracking, serve & side-switch markers, point timeline, team names/scores (names above boxes, allowed to wrap), selected serve, clip register |
+| Center (`>= 220dp` min + chrome) | Resizable video player (`320dp` default, `180–1200dp`), one-row transport, two-row game timeline, full legend |
+| Right (`292dp` default, `220–560dp`) | Current rally & focused trim timeline -> missed/extra footage -> left-out footage -> `Play only final cut` -> `Render scores` & `Render point timeline` -> privacy & open-source links |
 
-Each column is a flat Paper surface. Separate sidebar sections with horizontal rules
-and vertical rhythm; do not wrap each section in a card. Section toggles belong on
-the same row as their heading. Small cards remain appropriate for a bounded focused
-object, modal, or timeline track, but never as shells around an entire sidebar.
+- **Resizing:** Narrow drag handles between panes matching the dragged edge direction. The video player keeps its full dragged height even when letterboxed (never clamped by aspect ratio); tapping the video toggles play/pause with an accessible label.
+- **Timeline:** Always two sequential rows split at the source midpoint, both seekable, with complete legend directly below (rally core, padding, needs review, serve, side switch, excluded, joined gap). Low-confidence/review rallies keep their own review boundary until explicitly kept; explicit Keep = green, explicit Remove = red, automatic cleanup = separate pale removal state.
+- **Score defaults:** `Render scores` and `Render point timeline` start enabled for new projects; disabling score rendering also disables point-timeline rendering.
+- **Export tab:** Top-level flat workspace with three equal sections—**MP4 video** (duration, clip count, score toggles, persisted saved-video status that survives restarts, progress, Save MP4), **YouTube chapters** (ready count, Get YouTube chapters), and **Project file** (Save project without source media).
 
-### Resizable panes
+## Compact phone UI & Courtside Deck (`Rallies`)
 
-- Left sidebar: default `292dp`, constrained to `180–520dp`.
-- Right sidebar: default `292dp`, constrained to `220–560dp`.
-- Preserve at least `220dp` for the center pane plus required divider/chrome space.
-- Show a narrow, discoverable drag handle between each sidebar and the center.
-- Drag direction must match the edge being manipulated.
+### Courtside Deck (`Rallies` tab)
 
-The left default is deliberately wide enough for `Near`, team-switch controls, team
-names, and score labels without clipping. Team-name inputs sit above their score
-boxes; names may wrap rather than shrink into unreadable text.
+Opens by default for new projects/sessions (selected tab survives rotation/recreation outside project exports; all tabs share the same draft, score state, and player). Uses the C1 framed-sheet palette (seed `18391`) scoped strictly to `Rallies` (`#eef3f4` ground, white decision sheet, `#131416` ink, `#5d5f60` secondary text, `#1b6c80` accent, Courtside Sans 400/500/600 subset of IBM Plex Sans; based on [prototype](../artifacts/design-experiments/courtside-deck/v4/index.html)):
 
-### Video and transport
+- **Header & layout:** Needs-review and checked counts sit above the player outside the sheet. Portrait places the sheet below the video; wide windows place it alongside (scrollable for short screens and large fonts). Portrait Editor reuses the single top bar with no duplicate header/save/chapter controls (Export owns **Add scores to the final video**, **Score visibility** Always/Fade, and **Show the point history**; Settings owns project options, app version, and **Reset tutorial**).
+- **Tutorial (12 steps):** Opens real Rallies, list, missing-rally, Editor, and Export views without making edits; survives recreation; respects completion/dismissal (unfinished legacy Editor tours restart at rally review; empty projects skip focused-rally steps).
+- **Transport & scoreboard:** Playback speed (`1x/2x/4x/8x`) sits after duration; play/pause uses centered vector geometry; both scoreboard team names open the shared rename dialog.
+- **Trimming & focused timeline:** Starts with `Start −1s/+1s`, rally number, `End −1s/+1s`, plus continuous drag handles on the selected rally (no thumbnail strip). Shows previous/next retained rallies as muted bars (edge chevrons for distant neighbors; proportional context for short rallies; fixed window during drags; local scale tracks core length; off-view playhead uses an edge arrow). Trimming keeps the current frame if still inside the updated padded range, otherwise clamps to the nearest retained edge, and re-resolves group membership after trimming (serve/unresolved boundaries prevent auto-joining). Dragging enables ExoPlayer scrubbing mode, pauses for frame inspection, and finishes on the exact frame.
+- **Decisions & navigation:** Keep/Remove and Near/Far/**Not a serve** share Editor callbacks (removing a serve keeps Not a serve selected and lets Near/Far restore it). Clip, cleanup, and serving flags must all resolve before **Next review** enables; orphan cleanup/serve items stay reviewable. Footer has **Previous rally**, **Next review**, **Next rally** (preserving play/pause intent across buffered seeks; **All rallies** returns to the list; native Back returns/cancels).
+- **All rallies (Browse) & Add missing rally:** Scrollable list showing rally number, source time, score, and status (short wide windows compact the header and place current time over the video). Seeking inside a rally selects it; seeking a gap keeps selection and highlights **Add missing rally** without switching tabs. Collapsible source rail shows playback (filled dot) and list-center rally midpoint (outlined diamond)—manual scrolling suspends follow until explicit seek/scrubbing. **Add missing rally** uses Editor's accessible source timeline to create a manual cut strictly inside a non-ignored gap, then returns to Browse.
 
-- Review player default height: `320dp`; clamp resizing to `180–1200dp`.
-- The player consumes its chosen height even when the source is letterboxed. Do not
-  impose a smaller aspect-ratio-derived maximum.
-- Dragging the bottom resize handle changes height using display density.
-- Clicking anywhere on the video toggles play/pause and exposes an accessibility
-  label for the current action.
-- Put current time, total duration, speed, and the compact Play/Pause button in one
-  row below the player.
+### Compact Full Editor
 
-### Timeline
+Vertical adaptation of the desktop editor: score markers, point timeline, team names/scores, and selected serve sit above the resizable player (`176dp` default, `140–720dp`), followed by transport, review queues, timeline, focused controls, and a bounded scrollable clip register. Use Paper-filled outlined cards only to bound phone-sized tasks (with consistent internal padding), toggles on heading rows, and `>= 40–42dp` touch targets.
 
-- The desktop game timeline always divides the source window into two sequential
-  rows, with the midpoint ending row one and starting row two.
-- Both rows are seekable and show the same marker/state vocabulary.
-- Place the complete legend immediately below the timeline: rally core, padding,
-  needs review, serve, side switch, excluded, and joined gap.
-- A low-confidence or required-check rally keeps its own review boundary and review
-  styling until the user explicitly keeps it. Do not visually or behaviorally merge
-  it into surrounding retained footage first.
-- Explicit Keep changes the effective timeline state to green. Explicit Remove is
-  red; automatic cleanup remains a separate pale/secondary removal state.
+## Setup screens and global layout preferences
 
-### Right-side controls
+Setup uses the same shell, Paper surface, and responsive trigger with one short orientation heading and numbered workflow. Setup preview player resizes independently of review (`176dp` default / `140–720dp` compact; `320dp` default / `140–1200dp` desktop).
 
-Keep these as ruled sections in this order when space permits:
+Persist all six layout dimensions locally in `desktop_editor_layout` (re-clamped on read; never written to project JSON or cleared on project deletion): compact/desktop review player heights, compact/desktop setup player heights, and desktop left/right sidebar widths.
 
-1. current rally and focused trim timeline;
-2. missed or extra footage tools;
-3. left-out footage;
-4. `Play only final cut`;
-5. `Render scores` and `Render point timeline`;
-6. privacy and open-source links.
+## Accessibility & verification checklist
 
-`Render scores` and `Render point timeline` start enabled for a newly created
-project, matching score markers being prepared by default. Disabling score rendering
-also disables point-timeline rendering when the latter would no longer be meaningful.
+- Semantic descriptions on all drag handles (plus button fallbacks where essential), immediate seek/navigation on tap, readable disabled states (not opacity alone), safe font-scaling without clipping, proper Android Back handling, and full system-bar/cutout/split-screen inset support.
+- Before merging UI changes, check: compact/desktop breakpoint edges, split-screen & short-wide layouts, setup/review player resizing, sidebar drag directions/clamps, persistence across restarts/projects, zero clipped labels/counters, two-row desktop timeline + legend, color-vs-export agreement, clean Export tab with no duplicates, and flat Paper hierarchy.
 
-## Desktop Export tab
-
-Export is a real top-level tab, not a permanent sidebar card. It presents three
-parallel options on a flat workspace:
-
-- **MP4 video:** included duration and clip count, score-render toggle, persisted
-  saved-video status, progress, and Save MP4.
-- **YouTube chapters:** concise explanation, ready chapter count, and Get YouTube
-  chapters.
-- **Project file:** explains that edits and markers are saved without the source
-  video, and provides Save project.
-
-The saved-video label must come from persisted project export metadata, not a transient
-toast or process-local counter. It should survive app and device restarts.
-
-## Rebuilt compact phone UI
-
-Compact mode is a deliberate vertical version of the same editor, not the old UI
-compressed around the new features.
-
-- Keep score markers, point timeline, team names/scores, and selected serve ahead of
-  the player so score context is available while reviewing.
-- Place the clip register after the player, transport, review queues, timeline, and
-  focused controls where it can remain bounded and scrollable.
-- Use section cards only where a border meaningfully groups one phone-sized task.
-  Every such card needs consistent internal horizontal and vertical padding; content
-  must not touch its outline. This applies especially to selected serve, point
-  timeline, team names/scores, current rally, and setup controls.
-- Keep the same Paper background inside and outside cards. Cards provide grouping by
-  outline and spacing, not by a white fill or shadow.
-- Put toggles on the heading row and remove explanatory subtitles that repeat the
-  heading or visible control state.
-- Team-name fields remain above score boxes and may wrap.
-- Touch controls should generally be at least `40–42dp` high even when desktop
-  controls are denser.
-
-The compact review player is independently resizable, defaults to `176dp`, and is
-clamped to `140–720dp`. Clicking it also toggles play/pause.
-
-## Setup screens
-
-Setup uses the same shell, Paper surface, type scale, controls, and responsive trigger
-as review. Keep one concise orientation heading and the numbered workflow; do not
-turn setup into a marketing page.
-
-Once a source is chosen, its preview player is resizable so the user can set the game
-start and end accurately:
-
-- compact setup default `176dp`, range `140–720dp`;
-- desktop setup default `320dp`, range `140–1200dp`.
-
-Setup height is stored separately from review height so tuning the game window does
-not unexpectedly resize the editing workspace.
-
-## Global layout persistence
-
-Resizable dimensions are device/app preferences, not project data. Persist them in
-the shared `desktop_editor_layout` preferences and reuse them across projects and app
-restarts.
-
-Keep independent values for:
-
-- compact review player height;
-- desktop review player height;
-- compact setup player height;
-- desktop setup player height;
-- desktop left sidebar width;
-- desktop right sidebar width.
-
-Clamp stored values again when reading them. Layout preferences must never be included
-in project JSON, copied from one project to another, or reset when a project is deleted.
-
-## Android interaction and accessibility
-
-- All drag handles need semantic descriptions and a non-drag fallback is desirable
-  when a control becomes essential.
-- Video, timelines, serves, side switches, review counters, and rally rows seek or
-  navigate immediately; avoid a hidden secondary selection model.
-- Keep disabled controls readable and explain why an action is unavailable through
-  nearby state, not opacity alone.
-- Support system font scaling without clipping team names, timestamps, or action
-  labels; prefer wrapping or additional height over shrinking text.
-- Preserve Android back behavior for dialogs, menus, project setup, and editor tabs.
-- Respect system bars, display cutouts, split-screen insets, and freeform resizing.
-
-## Implementation guardrails
-
-Before accepting an Android UI change, verify:
-
-- compact phone and desktop/tablet modes at their breakpoint edges;
-- narrow split-screen and short-wide fallback behavior;
-- both setup and review player resizing;
-- both sidebar drag directions and width clamps;
-- persistence after activity and process restart, and across different projects;
-- no clipped team names, `Near`/`Far`, timestamps, or header counters;
-- two timeline rows plus the complete legend on desktop;
-- Keep/Remove/review-needed colors agree with effective export state;
-- Export exposes MP4, YouTube chapters, and project save without duplicating controls;
-- all major regions retain the shared off-white surface and flat ruled hierarchy.
-
-The responsive and persistence behavior is implemented in
-[`app/src/main/java/com/volleycut/nativeanalysis/EditorActivity.kt`](app/src/main/java/com/volleycut/nativeanalysis/EditorActivity.kt)
-and covered in part by
-[`app/src/test/java/com/volleycut/nativeanalysis/EditorLayoutModeTest.kt`](app/src/test/java/com/volleycut/nativeanalysis/EditorLayoutModeTest.kt).
+Code: [`EditorActivity.kt`](app/src/main/java/com/volleycut/nativeanalysis/EditorActivity.kt) and [`EditorLayoutModeTest.kt`](app/src/test/java/com/volleycut/nativeanalysis/EditorLayoutModeTest.kt).

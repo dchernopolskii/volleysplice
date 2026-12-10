@@ -1,12 +1,7 @@
-import type { Mat } from "@techstark/opencv-js";
-
 import { runtimeAssetUrl } from "../runtime-assets.ts";
-import type { OpenedMedia } from "./media.ts";
-import { sampleSpecialistFramesSequentially } from "./specialist-frame-sampling.ts";
 import {
   composeServingSideVerdict,
   COURT_FLOW_OFFSETS_SECONDS,
-  COURT_FLOW_STATISTICS,
   courtFlowFeatureNames,
   FLIGHT_GLOBAL_STATISTICS,
   FLIGHT_GRID_COLUMNS,
@@ -19,24 +14,22 @@ import {
   SERVING_SIDE_ASSET,
   SERVING_SIDE_FEATURE_VERSION,
   SERVING_SIDE_HEIGHT,
-  SERVING_SIDE_MODEL_FINGERPRINT,
-  SERVING_SIDE_MODEL_ID,
   SERVING_SIDE_WIDTH,
-  servingSideFeatureNames,
   tiedPercentileRanks,
   type ServingSideRuntimeModel,
 } from "./serving-side-model.ts";
 import type {
-  NormalizedRoi,
   OnDeviceInterval,
   OnDeviceServingSideOutput,
   ProductionServeOutputs,
 } from "./types.ts";
 import { loadOpenCv } from "./visual-features.ts";
+import { awaitWithAbort } from "./abortable.ts";
 
 type CvRuntime = typeof import("@techstark/opencv-js");
 
 export type ServingSideAnalysisInput = {
+  modelId?: string;
   intervals?: readonly OnDeviceInterval[];
   rallies?: readonly OnDeviceInterval[];
   times?: ArrayLike<number>;
@@ -67,6 +60,10 @@ export function loadServingSideRuntime(): Promise<ServingSideRuntimeModel> {
     .then(async (response) => {
       if (!response.ok) throw new Error(`Could not load serving-side model (${response.status}).`);
       return parseServingSideRuntime(await response.json());
+    })
+    .catch((cause) => {
+      runtimePromise = null;
+      throw cause;
     });
   return runtimePromise;
 }
@@ -746,11 +743,14 @@ export async function evaluateServingSideFrames(
   candidateLimit: number | null,
   sampled: ReadonlyMap<number, Uint8Array>,
   onProgress?: (completed: number, total: number) => void,
+  signal?: AbortSignal,
 ): Promise<ServingSideFrameEvaluation> {
-  const [cv, runtime] = await Promise.all([
+  signal?.throwIfAborted();
+  const [cv, runtime] = await awaitWithAbort(Promise.all([
     loadOpenCv(),
     loadServingSideRuntime(),
-  ]);
+  ]), signal);
+  signal?.throwIfAborted();
   return await servingSideOutputFromLoadedFrames(
     cv,
     runtime,
@@ -760,68 +760,4 @@ export async function evaluateServingSideFrames(
     sampled,
     onProgress,
   );
-}
-
-/**
- * Runs the frozen SERVSIDE237-FLIGHT model at each merged production interval start.
- * The complete candidate set is extracted before tied within-recording ranks are made.
- */
-export async function inferServingSides(
-  media: OpenedMedia,
-  roi: NormalizedRoi,
-  analysis: ServingSideAnalysisInput,
-  onProgress?: (progress: ServingSideProgress) => void,
-): Promise<OnDeviceServingSideOutput> {
-  const candidates = candidateIntervals(analysis);
-  const times = analysis.times ?? analysis.inferenceTimes;
-  const serveOutputs = analysis.productionServeOutputs;
-  if (!times || !serveOutputs) {
-    throw new Error("Serving-side inference requires both production serve-head outputs.");
-  }
-  if (candidates.length === 0) {
-    return {
-      modelId: SERVING_SIDE_MODEL_ID,
-      modelFingerprint: SERVING_SIDE_MODEL_FINGERPRINT,
-      featureVersion: SERVING_SIDE_FEATURE_VERSION,
-      anchorContract: SERVING_SIDE_ANCHOR_CONTRACT,
-      features: {
-        rows: 0,
-        columns: servingSideFeatureNames().length,
-        values: new Float64Array(0),
-      },
-      candidates: [],
-    };
-  }
-  onProgress?.({ stage: "loading", completed: 0, total: candidates.length, detail: "Getting serve markers ready" });
-  const plan = servingSideFramePlan(analysis, media.info.duration, null);
-  const sampled = await sampleSpecialistFramesSequentially(
-    media,
-    roi,
-    { servingSideTimes: plan.requestedTimes },
-    (completed, total) => onProgress?.({
-      stage: "frames",
-      completed,
-      total,
-      detail: `Checking serve court sides · ${completed}/${total}`,
-    }),
-  );
-  const evaluated = await evaluateServingSideFrames(
-    media.info.duration,
-    analysis,
-    null,
-    sampled.servingSide,
-    (completed, total) => onProgress?.({
-      stage: "features",
-      completed,
-      total,
-      detail: `Checking serve court sides · ${completed}/${total} rallies`,
-    }),
-  );
-  onProgress?.({
-    stage: "complete",
-    completed: candidates.length,
-    total: candidates.length,
-    detail: `Serve markers ready · ${candidates.length} rallies checked`,
-  });
-  return evaluated.output;
 }

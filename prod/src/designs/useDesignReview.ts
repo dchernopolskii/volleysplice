@@ -1,29 +1,29 @@
 import { projectDisplayName } from "@/lib/project-store";
 import { useEffect, useRef, useState } from "react";
 
-import {
-  createCutDraft,
-  cutDraftStorageKey,
-  cutDraftStorageKeys,
-  parseCutDraft,
-  type CutDraft,
-  type CutDraftSeed,
-} from "@/lib/cut-draft";
+import type { CutDraft, CutDraftSeed } from "@/lib/cut-draft";
 import {
   listProjects,
   projectAnalysisId,
-  putProjectReviewDraft,
   SELECTED_PROJECT_STORAGE_KEY,
   sourceCanReconnectFile,
   type VolleySpliceProject,
 } from "@/lib/project-store";
 import type { OnDeviceSuppression } from "@/lib/on-device/types";
+import { scoreSpecialistReadiness, type ScoreSpecialistReadiness } from "@/lib/score-specialist-state";
+import type { InferenceProgressStep } from "@/lib/inference-progress";
 import type {
   ExportInterval,
   ScoreOverlayOptions,
 } from "@/lib/on-device/export";
 import type { ProductAnalysis } from "@/lib/product-analysis";
-import { createModelReviewDraft, withModelScoreMarkers } from "@/lib/model-review-draft";
+import { createModelReviewDraft } from "@/lib/model-review-draft";
+import {
+  browserDraftStorage,
+  restoreProjectReviewDraft,
+  saveProjectReviewDraft,
+  type DraftSaveResult,
+} from "@/lib/review-draft-persistence";
 
 import { normalizeCleanupDecisions } from "./taste/cleanup-decisions";
 
@@ -76,9 +76,20 @@ export type DesignCleanupSuggestion = {
   decision: "pending" | "keep" | "suppress";
 };
 
+export type DesignScoreRecovery = {
+  stages: ScoreSpecialistReadiness;
+  status: "idle" | "queued" | "running" | "cancelling";
+  detail: string;
+  steps?: InferenceProgressStep[];
+  retry?: () => void;
+  cancel?: () => void;
+};
+
 export type ReadyDesignReview = {
   state: "ready";
   projectId: string;
+  projectInstanceId?: string;
+  legacyDraftStorage?: boolean;
   projectName: string;
   sourceName: string;
   sourceSize: number;
@@ -109,7 +120,9 @@ export type ReadyDesignReview = {
     videoUrl: string | null;
   }>;
   queueVideoExport: (request: DesignVideoExportRequest) => void;
-  saveDraft: (draft: CutDraft) => void;
+  saveDraft: (draft: CutDraft) => Promise<DraftSaveResult> | void;
+  /** Optional: source-copy labs can show readiness without running inference. */
+  scoreRecovery?: DesignScoreRecovery;
 };
 
 export type DesignReviewState =
@@ -206,42 +219,6 @@ function reviewSeed(project: VolleySpliceProject): CutDraftSeed | null {
   };
 }
 
-function restoredDraft(project: VolleySpliceProject, seed: CutDraftSeed): CutDraft {
-  const withGeneratedScoreMarkers = (draft: CutDraft) => withModelScoreMarkers(draft, project.analysis!);
-  const persistedDrafts: CutDraft[] = [];
-  try {
-    for (const key of cutDraftStorageKeys(seed.analysisId)) {
-      const raw = window.localStorage.getItem(key);
-      const parsed = raw ? parseCutDraft(raw, seed) : null;
-      if (parsed) persistedDrafts.push(parsed);
-    }
-  } catch {
-    // Imported or inferred state below remains usable when storage is restricted.
-  }
-  if (project.reviewDraft) {
-    const indexedDbDraft = parseCutDraft(
-      JSON.stringify(project.reviewDraft),
-      seed,
-    );
-    if (indexedDbDraft) persistedDrafts.push(indexedDbDraft);
-  }
-  const latestPersistedDraft = persistedDrafts.sort(
-    (left, right) =>
-      (Date.parse(right.updatedAt) || 0) - (Date.parse(left.updatedAt) || 0),
-  )[0];
-  if (latestPersistedDraft) {
-    return withGeneratedScoreMarkers(latestPersistedDraft);
-  }
-  if (project.importedFeedback?.initialDraft) {
-    const imported = parseCutDraft(
-      JSON.stringify(project.importedFeedback.initialDraft),
-      seed,
-    );
-    if (imported) return withGeneratedScoreMarkers(imported);
-  }
-  return withGeneratedScoreMarkers(createCutDraft(seed));
-}
-
 function cleanupSuggestions(
   project: VolleySpliceProject,
   draft: CutDraft,
@@ -286,8 +263,10 @@ type DesignReviewOptions = {
   videoUrl?: string | null;
   productAnalysis?: ProductAnalysis | null;
   onSelectProject?: (projectId: string | null) => void;
+  /** The owner validates and links once; it must reject if attachment fails. */
   onAttachSource?: (file: File) => void | Promise<void>;
   onQueueVideoExport?: (request: DesignVideoExportRequest) => void;
+  scoreRecovery?: DesignScoreRecovery;
 };
 
 export function useDesignReview(
@@ -329,16 +308,34 @@ export function useDesignReview(
           });
           return;
         }
-        const draft = restoredDraft(project, seed);
+        const draft = restoreProjectReviewDraft(project, seed, browserDraftStorage());
         const attachSource = async (file: File) => {
-          if (!(await sourceCanReconnectFile(project.source, file))) {
+          try {
+            if (options.onAttachSource) {
+              // App owns both validation and linking. Rechecking here creates
+              // a second fallible read whose rejection must not be ignored.
+              await options.onAttachSource(file);
+            } else if (!(await sourceCanReconnectFile(project.source, file))) {
+              return {
+                ok: false,
+                message: `That file does not match ${project.source.name}. Choose the original video used by this project.`,
+                videoUrl: null,
+              };
+            }
+          } catch (cause) {
             return {
               ok: false,
-              message: `That file does not match ${project.source.name}. Choose the original video used by this project.`,
+              message: `Could not reconnect the video: ${cause instanceof Error ? cause.message : String(cause)}`,
               videoUrl: null,
             };
           }
-          await options.onAttachSource?.(file);
+          if (canceled) {
+            return {
+              ok: false,
+              message: "This review is no longer open. Open the project again to reconnect its source.",
+              videoUrl: null,
+            };
+          }
           const videoUrl = URL.createObjectURL(file);
           if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
           videoUrlRef.current = videoUrl;
@@ -358,26 +355,13 @@ export function useDesignReview(
             videoUrl,
           };
         };
-        const saveDraft = (next: CutDraft) => {
-          const persistedDraft = {
-            ...next,
-            updatedAt: new Date().toISOString(),
-          };
-          try {
-            window.localStorage.setItem(
-              cutDraftStorageKey(seed.analysisId),
-              JSON.stringify(persistedDraft),
-            );
-          } catch {
-            // The current editor remains usable in memory when browser storage is restricted.
-          }
-          void putProjectReviewDraft(project.id, persistedDraft).catch(() => {
-            // localStorage remains the synchronous fallback when IndexedDB is unavailable.
-          });
-        };
+        const saveDraft = (next: CutDraft) =>
+          saveProjectReviewDraft(project.id, seed, next, browserDraftStorage(), project.instanceId);
         setReview({
           state: "ready",
           projectId: project.id,
+          projectInstanceId: project.instanceId,
+          legacyDraftStorage: project.legacyDraftStorage,
           projectName: project.source.name.replace(/\.[^.]+$/, ""),
           sourceName: project.source.name,
           sourceSize: project.source.size,
@@ -385,6 +369,7 @@ export function useDesignReview(
           sourceFile: options.sourceFile ?? null,
           videoUrl: options.videoUrl ?? null,
           productAnalysis: options.productAnalysis ?? null,
+          scoreRecovery: options.scoreRecovery ?? { stages: scoreSpecialistReadiness(project), status: "idle", detail: "" },
           duration: project.info.duration,
           width: project.info.width,
           height: project.info.height,
@@ -399,7 +384,10 @@ export function useDesignReview(
           projectStatus: project.status,
           draft,
           draftSeed: seed,
-          modelDraft: createModelReviewDraft(seed, project.analysis),
+          modelDraft: createModelReviewDraft(seed, {
+            ...project.analysis,
+            sideSwitchEnabled: project.sideSwitchEnabled,
+          }),
           suppression: project.analysis.suppression,
           cleanupSuggestions: cleanupSuggestions(project, draft),
           projects: projectChoices,
@@ -448,6 +436,13 @@ export function useDesignReview(
             ...(current.state === "ready"
               ? {
                   workActivity: options.workActivity ?? [],
+                  scoreRecovery: options.scoreRecovery ?? current.scoreRecovery,
+                  modelDraft: (() => {
+                    const project = options.projects?.find((candidate) => candidate.id === current.projectId);
+                    return project?.analysis ? createModelReviewDraft(current.draftSeed, {
+                      ...project.analysis, sideSwitchEnabled: project.sideSwitchEnabled,
+                    }) : current.modelDraft;
+                  })(),
                   exportJob:
                     options.exportJobs?.find(
                       (job) => job.projectId === current.projectId,
@@ -465,6 +460,7 @@ export function useDesignReview(
     options.onSelectProject,
     options.projects,
     options.workActivity,
+    options.scoreRecovery,
   ]);
 
   useEffect(() => {

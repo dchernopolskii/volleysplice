@@ -1,15 +1,36 @@
 import SwiftUI
 import AVKit
+import AVFAudio
 import UniformTypeIdentifiers
+
+struct WindowCanvasColorKey: PreferenceKey {
+    static let defaultValue = Color(red: 0.973, green: 0.969, blue: 0.933)
+    static func reduce(value: inout Color, nextValue: () -> Color) { value = nextValue() }
+}
 
 @main
 struct VolleySpliceApp: App {
+    #if DEBUG
+    static let expectedPrimaryAppIconName = "AppIconDebug"
+    #else
+    static let expectedPrimaryAppIconName = "AppIcon"
+    #endif
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model = WorkspaceModel()
+    @State private var windowCanvas = WindowCanvasColorKey.defaultValue
+    init() {
+        SimulatorParityFixture.prepareLaunchDefaultsIfRequested()
+    }
     var body: some Scene {
         WindowGroup {
-            WorkspaceView(model: model)
-                .interfaceScaled(isWindow: true)
+            ZStack {
+                windowCanvas.ignoresSafeArea()
+                PhoneTestViewport {
+                    WorkspaceView(model: model)
+                    .interfaceScaled(isWindow: true)
+                }
+            }
+                .onPreferenceChange(WindowCanvasColorKey.self) { windowCanvas = $0 }
                 .preferredColorScheme(.light)
                 .onAppear { setIdle(scenePhase); model.queue.sceneChanged(scenePhase) }
                 .onChange(of: scenePhase) { _, phase in
@@ -46,10 +67,24 @@ struct VolleySpliceApp: App {
     @Published var busy = false
     @Published var result: AnalysisResult?
     @Published var error: String?
-    @Published var files: [URL] = []
-    @Published var exportURL: URL?
     @Published var project: ProjectDocument?
     @Published var projects: [URL] = []
+    var projectStatuses: [URL: String] {
+        var values: [URL: String] = [:]
+        for job in queue.jobs where job.state != .completed {
+            let safeId = job.projectId.filter { $0.isLetter || $0.isNumber || $0 == "-" }
+            let url = documents.appendingPathComponent("project-\(safeId).volleyproject.json")
+            switch job.state {
+            case .queued: values[url] = "Queued"
+            case .running: values[url] = job.kind == .scores ? "Preparing scores" : job.kind == .videoExport ? "Exporting" : "Analyzing"
+            case .cancelling: values[url] = "Stopping"
+            case .failed, .interrupted: values[url] = "Needs attention"
+            case .cancelled: values[url] = "Stopped"
+            case .completed: break
+            }
+        }
+        return values
+    }
     @Published private(set) var projectModels: [URL: RallyModel] = [:]
     @Published private(set) var projectNames: [URL: String] = [:]
     @Published private(set) var projectDates: [URL: Date] = [:]
@@ -74,7 +109,6 @@ struct VolleySpliceApp: App {
     let queue: ProcessingQueue
     @Published var showStorage = false
     @Published var showQueue = false
-    @Published var showFileExport = false
     var afterQueueDismiss: (() -> Void)?
     init(documents: URL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0],
          support: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]) {
@@ -87,6 +121,13 @@ struct VolleySpliceApp: App {
             return try await self.processJob(job)
         }
         queue.onChange = { [weak self] in self?.objectWillChange.send() }
+        do {
+            // Video audio should play even in Silent mode. Let AVPlayer activate
+            // the session when playback starts so opening the app doesn't interrupt other audio.
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        } catch {
+            self.error = "Could not enable video audio: \(error.localizedDescription)"
+        }
         refreshFiles()
     }
     func clearFeatureCache() {
@@ -107,7 +148,6 @@ struct VolleySpliceApp: App {
             let result = await Task.detached(priority: .utility) {
                 let entries = (try? FileManager.default.contentsOfDirectory(at: folder,
                     includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-                let media = entries.filter { ["mp4", "mov", "m4v"].contains($0.pathExtension.lowercased()) }.sorted { $0.lastPathComponent < $1.lastPathComponent }
                 let saved = entries.filter { $0.lastPathComponent.hasSuffix(".volleyproject.json") }
                 let present = Set(saved)
                 var names = previousNames.filter { present.contains($0.key) }, dates = previousDates.filter { present.contains($0.key) }
@@ -124,17 +164,17 @@ struct VolleySpliceApp: App {
                     dates[url] = metadata.flatMap { $0.updatedAtMs > 0 ? Date(timeIntervalSince1970: Double($0.updatedAtMs) / 1000) : nil } ?? modified
                     revisions[url] = modified
                 }
-                return (media, saved, names, dates, revisions, models)
+                return (saved: saved, names: names, dates: dates, revisions: revisions, models: models)
             }.value
             guard !Task.isCancelled, generation == fileRefreshGeneration else { return }
-            projectModels = result.5
-            files = result.0; projectNames = result.2; projectDates = result.3; projectLabelRevisions = result.4
-            if let project, result.1.contains(projectURL(project)), project.draft.updatedAtMs > 0 {
+            projectModels = result.models
+            projectNames = result.names; projectDates = result.dates; projectLabelRevisions = result.revisions
+            if let project, result.saved.contains(projectURL(project)), project.draft.updatedAtMs > 0 {
                 projectModels[projectURL(project)] = ProjectArchive.rallyModel(project.feedback)
                 projectNames[projectURL(project)] = project.sourceName
                 projectDates[projectURL(project)] = Date(timeIntervalSince1970: Double(project.draft.updatedAtMs) / 1000)
             }
-            projects = result.1.sorted {
+            projects = result.saved.sorted {
                 let first = projectDates[$0] ?? .distantPast, second = projectDates[$1] ?? .distantPast
                 return first == second ? $0.lastPathComponent < $1.lastPathComponent : first > second
             }
@@ -381,7 +421,7 @@ struct VolleySpliceApp: App {
                 project = try ProjectPersistence.publish(staged, current: current)
                 let url = documents.appendingPathComponent("\(snapshot.id).model-feedback.json")
                 try await Task.detached { try bytes.write(to: url, options: .atomic) }.value
-                exportURL = url; shareItems = [url]; showShare = true; busy = false; status = "Project export ready"
+                shareItems = [url]; showShare = true; busy = false; status = "Project export ready"
             } catch { fail(error) }
         }
     }
@@ -389,6 +429,20 @@ struct VolleySpliceApp: App {
     @Published var showExportFolder = false
     func exportVideo() { showExportDestination = true }
     #if DEBUG
+    func neuralServingCheck() {
+        guard !busy else { return }; busy = true; status = "Checking paired serving models"
+        let documents = documents, cache = cacheFolder
+        work = Task {
+            do {
+                status = try await Task.detached {
+                    try await DeviceNeuralServingCheck.run(documents: documents, cache: cache) { fraction, detail in
+                        Task { @MainActor in self.progress = fraction; self.status = detail }
+                    }
+                }.value
+                busy = false
+            } catch { fail(error) }
+        }
+    }
     func golden() {
         guard !busy else { return }; busy = true; status = "Checking canonical features"
         work = Task {
@@ -411,10 +465,10 @@ struct VolleySpliceApp: App {
         let destination = documents.appendingPathComponent("device-export-check-\(UUID().uuidString.prefix(8)).mp4")
         work = Task {
             do {
-                let output = try await DeviceExportCheck.run(source: source, destination: destination) { fraction, text in
+                _ = try await DeviceExportCheck.run(source: source, destination: destination) { fraction, text in
                     Task { @MainActor in if self.busy { self.progress = fraction; self.status = text } }
                 }
-                exportURL = output.videoURL; status = "PASS: native export 13.500 s, score overlay and chapters"; busy = false
+                status = "PASS: native export 13.500 s, score overlay and chapters"; busy = false
             } catch { fail(error) }
         }
     }
@@ -448,12 +502,13 @@ struct WorkspaceView: View {
         })
     }
     var body: some View {
+        VStack(spacing: 0) {
         Group {
         if model.showEditor, let project = model.project {
             EditorWorkspace(project: Self.editorBinding($model.project, snapshot: project), player: model.player,
                             onSave: { if model.project?.id == project.id { model.saveProject() } }, onExportProject: { model.exportProject() },
                             onExportVideo: { model.exportVideo() }, onBack: { model.flushProject(); model.showEditor = false; model.player.pause() },
-                            savedProjects: model.projects, projectNames: model.projectNames, projectDates: model.projectDates, projectModels: model.projectModels,
+                            savedProjects: model.projects, projectNames: model.projectNames, projectDates: model.projectDates, projectModels: model.projectModels, projectStatuses: model.projectStatuses,
                             onSelectProject: model.openProject, onNewProject: model.beginNewProject,
                             onManageStorage: { if model.flushProject() { model.showStorage = true } },
                             onDeleteProject: model.deleteCurrentProject, onShowQueue: { model.showQueue = true },
@@ -464,14 +519,11 @@ struct WorkspaceView: View {
             NewProjectWorkspace(model: model, chooseVideo: { choosingReconnectSource = false; choosingVideoSource = true }, openSaved: { pickerKind = .project; importing = true })
         }
         }
+        }
         .guidedTour(stage: model.showEditor ? .editor : .setup, sourceReady: model.media != nil,
                     scoreTrackingEnabled: model.project?.draft.scoreTracking["enabled"]?.bool ?? false)
         .modifier(ExportDestinationPresentation(model: model))
         .task { await SimulatorParityFixture.openIfRequested(model) }
-        .safeAreaInset(edge: .bottom) {
-            ProcessingQueueBar(queue: model.queue) { model.showQueue = true }
-                .background(paper).foregroundStyle(ink).tint(Color(red: 47 / 255, green: 104 / 255, blue: 85 / 255))
-        }
         .sheet(isPresented: $model.showQueue, onDismiss: {
             let action = model.afterQueueDismiss; model.afterQueueDismiss = nil; action?()
         }) {
@@ -480,9 +532,6 @@ struct WorkspaceView: View {
             }).interfaceScaled()
         }
         .sheet(isPresented: $model.showStorage) { AppStorageView(model: model).interfaceScaled() }
-        .sheet(isPresented: $model.showFileExport) {
-            DocumentExportPicker(urls: model.shareItems) { model.showFileExport = false }
-        }
         .overlay(alignment: .bottom) {
             if model.showEditor && model.busy {
                 VStack { Text(model.status); ProgressView(value: model.progress); Button("Cancel") { model.cancel() } }

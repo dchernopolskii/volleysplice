@@ -42,8 +42,8 @@ android {
         // Android 14 is the minimum supported platform for the release build.
         minSdk = 34
         targetSdk = providers.gradleProperty("volleycut.targetSdk").orElse("37").get().toInt()
-        versionCode = 31
-        versionName = "0.10.17"
+        versionCode = 53
+        versionName = "0.10.39"
 
         buildConfigField("boolean", "BLACK_VIDEO_PREVIEW", "false")
 
@@ -86,8 +86,12 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    sourceSets.getByName("main").java.srcDir("../video-common/src/main/java")
-    sourceSets.getByName("main").java.srcDir("../neural-runtime/src/main/java")
+    sourceSets.getByName("main").java.directories += "../video-common/src/main/java"
+    sourceSets.getByName("main").java.directories += "../neural-runtime/src/main/java"
+    sourceSets.getByName("test").kotlin.directories += "src/testSupport/kotlin"
+    sourceSets.getByName("androidTest").kotlin.directories += "src/testSupport/kotlin"
+    sourceSets.getByName("androidTest").assets.directories += "src/test/resources"
+    sourceSets.getByName("androidTest").assets.directories += rootProject.file("../ios/Tests/Fixtures").path
 
     buildFeatures {
         compose = true
@@ -100,9 +104,9 @@ android {
 }
 
 if (providers.gradleProperty("pipelineBenchmark").isPresent) {
-    android.sourceSets.getByName("debug").java.srcDir("src/pipelineBenchmark/java")
+    android.sourceSets.getByName("debug").java.directories += "src/pipelineBenchmark/java"
     android.sourceSets.getByName("debug").manifest.srcFile("src/pipelineBenchmark/AndroidManifest.xml")
-    android.sourceSets.getByName("debug").java.srcDir("../neuralbenchmark/src/main/java")
+    android.sourceSets.getByName("debug").java.directories += "../neuralbenchmark/src/main/java"
     dependencies {
         add("debugImplementation", "com.google.ai.edge.litert:litert:1.4.2")
         add("debugImplementation", "com.google.ai.edge.litert:litert-gpu:1.4.2")
@@ -111,7 +115,7 @@ if (providers.gradleProperty("pipelineBenchmark").isPresent) {
 }
 
 val generatedNeuralAssets = layout.buildDirectory.dir("generated/neural-assets")
-android.sourceSets.getByName("main").assets.srcDir(generatedNeuralAssets.get().asFile)
+android.sourceSets.getByName("main").assets.directories += generatedNeuralAssets.get().asFile.path
 val prepareNeuralAssets by tasks.registering {
     val manifest = rootProject.file("../models/distilled-large/android-manifest.json")
     val bundleRoot = providers.environmentVariable("VOLLEYCUT_NEURAL_ASSETS_DIR")
@@ -152,6 +156,42 @@ val prepareNeuralAssets by tasks.registering {
         rootProject.file("../models/distilled-large/licenses").copyRecursively(
             target.resolve("licenses"), overwrite = true,
         )
+    }
+}
+
+val generatedServingAssets = layout.buildDirectory.dir("generated/serving-assets")
+android.sourceSets.getByName("main").assets.directories += generatedServingAssets.get().asFile.path
+val prepareServingAssets by tasks.registering {
+    val manifest = rootProject.file("../models/serving-side/android-manifest.json")
+    val graphs = rootProject.file("../prod/public/runtime/serving-models")
+    val rallyManifest = rootProject.file("../models/distilled-large/android-manifest.json")
+    inputs.files(manifest, rallyManifest)
+    inputs.dir(graphs)
+    outputs.dir(generatedServingAssets)
+    doLast {
+        val canonical = manifest.readText(Charsets.UTF_8).replace("\r\n", "\n").toByteArray(Charsets.UTF_8)
+        check(MessageDigest.getInstance("SHA-256").digest(canonical).joinToString("") { "%02x".format(it.toInt() and 255) } ==
+            "ffc0aaf5a46344e51702bf4e4a8c4fbfa02cc8c2240c23e8ea94b3929122aada") { "Serving catalog integrity mismatch" }
+        val catalog = JsonSlurper().parse(manifest) as Map<*, *>
+        val rally = (JsonSlurper().parse(rallyManifest) as Map<*, *>)["variants"] as Map<*, *>
+        val target = generatedServingAssets.get().asFile.resolve("serving-models")
+        for ((selection, rawVariant) in catalog["variants"] as Map<*, *>) {
+            val variant = rawVariant as Map<*, *>
+            val paired = rally[selection] as Map<*, *>
+            val encoder = (paired["files"] as Map<*, *>)["encoder"] as Map<*, *>
+            check(variant["rallyModelId"] == paired["id"] && variant["encoderSha256"] == encoder["sha256"] &&
+                variant["encoderWeightsSha256"] == paired["encoderWeightsSha256"]) { "Serving head does not match the Android rally encoder" }
+            val directory = variant["directory"] as String
+            check(directory in setOf("f1", "recall"))
+            val metadata = variant["file"] as Map<*, *>
+            check(metadata["name"] == "head.onnx")
+            val source = graphs.resolve(directory).resolve("head.onnx")
+            val digest = MessageDigest.getInstance("SHA-256").digest(source.readBytes()).joinToString("") { "%02x".format(it.toInt() and 255) }
+            check(source.length() == (metadata["sizeBytes"] as Number).toLong() && digest == metadata["sha256"]) { "Serving head integrity mismatch" }
+            val output = target.resolve(directory).resolve("head.onnx")
+            output.parentFile.mkdirs(); source.copyTo(output, overwrite = true)
+        }
+        manifest.copyTo(target.resolve("manifest.json"), overwrite = true)
     }
 }
 
@@ -212,7 +252,7 @@ val verifySideSwitchAsset by tasks.registering {
 }
 
 tasks.named("preBuild").configure {
-    dependsOn(verifySuppressionAsset, verifyServingSideAsset, verifySideSwitchAsset, prepareNeuralAssets)
+    dependsOn(verifySuppressionAsset, verifyServingSideAsset, verifySideSwitchAsset, prepareNeuralAssets, prepareServingAssets)
 }
 
 dependencies {

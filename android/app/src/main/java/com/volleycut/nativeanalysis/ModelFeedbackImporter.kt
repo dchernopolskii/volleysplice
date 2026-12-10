@@ -39,10 +39,11 @@ internal object ModelFeedbackImporter {
 
     fun import(context: Context, text: String): NativeProject {
         val imported = parse(text)
+        val seed = checkNotNull(imported.project.editorSeed())
+        // Refuse an unreadable target before publishing an imported project.
+        EditorDraftStore(context, seed).save(imported.draft)
         imported.featureCache?.let { hydrateFeatureCache(context, imported.project, it) }
         NativeProjectStore.save(context, imported.project)
-        val seed = checkNotNull(imported.project.editorSeed())
-        EditorDraftStore(context, seed).save(imported.draft)
         EditorProjectStore.save(context, seed)
         NativeProjectStore.setSelectedId(context, imported.project.id)
         return imported.project
@@ -121,8 +122,13 @@ internal object ModelFeedbackImporter {
                 (agreement == null || if (RallyModels.isNeural(inference.getString("modelId"))) agreement == "neural"
                 else ProductionEnsemble.isValidAgreement(agreement))
             ) { "Feedback contains an invalid production range" }
-            SeedRange(secondsToMs(start), secondsToMs(end), confidence.toFloat(), agreement)
+            val defaultId = "R${(index + 1).toString().padStart(3, '0')}"
+            val rangeId = if (it.isNull("id")) null else it.getString("id").also { id ->
+                require(id.isNotBlank()) { "Feedback range identity is blank" }
+            }.takeUnless { id -> id == defaultId }
+            SeedRange(secondsToMs(start), secondsToMs(end), confidence.toFloat(), agreement, rangeId)
         } }
+        ServingSideModelRunner.candidates(ranges) // Reject ambiguous imported identities even without score output.
         val serveOutputs = inference.optJSONObject("componentServeOutputs")?.let { outputs ->
             val times = decodeNumeric(inference.getJSONObject("timestamps"))
             require(times.all { it in 0.0..duration } &&
@@ -137,8 +143,16 @@ internal object ModelFeedbackImporter {
             }
         } ?: AnalysisTypes.ProductionServeOutputs.empty()
         val servingSide = inference.optJSONObject("servingSide")?.let(::decodeServingSide)
-        val sideSwitchEnabled = inference.optJSONObject("sideSwitch") != null
-        val suppression = inference.optJSONObject("suppression")?.let(::decodeSuppression)
+        val sideSwitch = if (inference.isNull("sideSwitch")) null else
+            SideSwitchJson.decodeFeedback(inference.getJSONObject("sideSwitch"), duration)
+        val sideSwitchEnabled = if (source.has("generateSideSwitchMarkers")) {
+            source.get("generateSideSwitchMarkers").also {
+                require(it is Boolean) { "source.generateSideSwitchMarkers must be a boolean" }
+            } as Boolean
+        } else true // Historical web preference; independent of retained output presence.
+        val suppression = inference.optJSONObject("suppression")
+            ?.takeUnless { RallyModels.isNeural(inference.getString("modelId")) }
+            ?.let(::decodeSuppression)
         val id = "import-${UUID.randomUUID()}"
         val projectSource = ProjectSource(
             uri = "content://com.volleycut.nativeanalysis.import/$id",
@@ -151,6 +165,7 @@ internal object ModelFeedbackImporter {
         )
         val projectWithoutCacheIdentity = NativeProject(
             id = id,
+            draftNamespace = id,
             source = projectSource,
             media = AnalysisTypes.MediaInfo(
                 duration, mediaJson.optInt("width"), mediaJson.optInt("height"),
@@ -172,8 +187,9 @@ internal object ModelFeedbackImporter {
             } ?: AnalysisTypes.ProductionComponents.empty(),
             productionServeOutputs = serveOutputs,
             servingSide = servingSide,
+            sideSwitch = sideSwitch,
             sideSwitchEnabled = sideSwitchEnabled,
-            servingSideStatus = if (servingSide == null) {
+            servingSideStatus = if (servingSide == null || (sideSwitchEnabled && sideSwitch == null)) {
                 ServingSideAnalysisStatus.NOT_RUN
             } else ServingSideAnalysisStatus.READY,
             servingSideError = if (servingSide == null) "Imported bundle has no serving-side output" else null,
@@ -184,18 +200,19 @@ internal object ModelFeedbackImporter {
             },
             createdAtMs = nowMs,
             updatedAtMs = nowMs,
+            feedbackWarnings = SideSwitchJson.decodeWarnings(bundle),
         )
         val project = projectWithoutCacheIdentity.copy(
             servingSideCacheIdentity = servingSide?.let {
                 ServingSideCache.identity(projectWithoutCacheIdentity)
             },
         )
-        require(servingSide == null || servingSide.isReusableFor(ranges)) {
+        require(servingSide == null || servingSide.isReusableFor(ranges, project.modelId) || servingSide.isReusableFor(ranges)) {
             "Serving-side candidates do not match the imported production ranges"
         }
         val seed = checkNotNull(project.editorSeed())
         val corrections = bundle.getJSONObject("corrections")
-        val draft = decodeDraft(corrections, seed, durationMs)
+        val draft = PortableReviewPreferences.import(decodeDraft(corrections, seed, durationMs), corrections, bundle)
         val featureCache = decodeFeatureCache(bundle.optJSONObject("features"), inference, project)
         return Imported(project, draft, featureCache)
     }
@@ -253,7 +270,7 @@ internal object ModelFeedbackImporter {
             probabilities.getJSONObject("deadState"),
             intArrayOf(rows),
         ).toProbabilityFloats("Feedback dead-state probabilities")
-        inference.optJSONObject("suppression")?.let { suppression ->
+        inference.optJSONObject("suppression")?.takeIf { project.suppression != null }?.let { suppression ->
             require(decodeNumeric(
                 suppression.getJSONObject("timestamps"),
                 intArrayOf(rows),
@@ -418,6 +435,13 @@ internal object ModelFeedbackImporter {
         require(selectedPolicyName in SuppressionPolicyEngine.Policy.entries.map { it.wireName }) {
             "Invalid suppression policy"
         }
+        val initialBehavior = if (corrections.has("suppressionInitialBehavior")) {
+            val raw = corrections.get("suppressionInitialBehavior")
+            require(raw is String) { "Invalid suppression initial behavior" }
+            requireNotNull(SuppressionInitialBehavior.entries.firstOrNull { it.wireName == raw }) {
+                "Invalid suppression initial behavior"
+            }
+        } else SuppressionInitialBehavior.DISABLE_INITIALLY
         val draft = EditorDraft(
             sourceRevision = seed.sourceRevision,
             updatedAtMs = runCatching {
@@ -438,6 +462,7 @@ internal object ModelFeedbackImporter {
                     it.optBoolean("included", true),
                     if (origin == "manual") CutOrigin.MANUAL else CutOrigin.INFERRED,
                     if (it.isNull("agreement")) null else it.optString("agreement"),
+                    ExplicitRallyGroups.decode(it),
                 )
             } },
             ignoredIntervals = List(ignored.length()) { index -> ignored.getJSONObject(index).let {
@@ -449,6 +474,7 @@ internal object ModelFeedbackImporter {
             selectedSuppressionPolicy = SuppressionPolicyEngine.Policy.fromWireName(
                 selectedPolicyName,
             ),
+            suppressionInitialBehavior = initialBehavior,
             suppressionDecisionOverrides = decisionOverrides,
             suppressionScopeOverrides = scopeOverrides,
             userTouchedCutIds = buildSet {
@@ -475,6 +501,7 @@ internal object ModelFeedbackImporter {
                 it.id.isNotBlank() && it.startMs in 0 until it.endMs && it.endMs <= durationMs
             } && draft.userTouchedCutIds.all { touched -> draft.cuts.any { it.id == touched } }
         ) { "Feedback corrections are not compatible with this editor version" }
+        ExplicitRallyGroups.validate(draft.cuts)
         return EditorMath.alignRallyServeMarkers(draft)
     }
 
@@ -505,7 +532,7 @@ internal object ModelFeedbackImporter {
         ) { "Feedback uses a different production component" }
     }
 
-    private fun decodeServingSide(json: JSONObject): ServingSideOutput {
+    internal fun decodeServingSide(json: JSONObject): ServingSideOutput {
         val features = json.getJSONObject("features")
         val rows = features.getInt("rows")
         val columns = features.getInt("columns")
@@ -536,8 +563,10 @@ internal object ModelFeedbackImporter {
                 )
             } },
         ).also { output ->
-            require(output.modelId == SERVING_SIDE_MODEL_ID &&
-                output.modelFingerprint == SERVING_SIDE_MODEL_FINGERPRINT &&
+            require(listOf(FeatureSchema.MODEL_ID, RallyModels.F1, RallyModels.RECALL).any {
+                val identity = NeuralServingContract.identity(it)
+                output.modelId == identity.first && output.modelFingerprint == identity.second
+            } &&
                 output.featureVersion == SERVING_SIDE_FEATURE_VERSION &&
                 output.anchorContract == SERVING_SIDE_ANCHOR_CONTRACT &&
                 output.columns == SERVING_SIDE_FEATURE_COLUMNS &&
@@ -569,13 +598,22 @@ internal object ModelFeedbackImporter {
         require(json.optInt("policyContractVersion") == 1)
         val timestamps = decodeNumeric(json.getJSONObject("timestamps"))
         val probabilities = decodeNumeric(json.getJSONObject("probabilities"))
-            .map(Double::toFloat).toFloatArray()
+            .toProbabilityFloats("Feedback suppression probabilities")
         require(probabilities.size == timestamps.size)
+        val retainedProbabilities = json.optJSONObject("retainedProbabilities")?.let { retained ->
+            require(timestamps.isEmpty() && probabilities.isEmpty()) {
+                "Retained suppression probabilities require an absent trace timeline"
+            }
+            val shape = retained.getJSONArray("shape")
+            require(shape.length() == 1)
+            decodeNumeric(retained, intArrayOf(shape.getInt(0)))
+                .toProbabilityFloats("Retained suppression probabilities")
+        } ?: probabilities
         val suggestions = json.getJSONArray("suggestions")
         return AnalysisTypes.SuppressionAnalysis(
             json.getString("modelId"), json.getString("artifactSha256"),
             json.getString("weightsSha256"), json.getString("decoderVersion"),
-            probabilities,
+            retainedProbabilities,
             decodeIntervals(json.getJSONArray("decodedIntervals")),
             List(suggestions.length()) { index -> suggestions.getJSONObject(index).let { item ->
                 AnalysisTypes.SuppressionSuggestion(

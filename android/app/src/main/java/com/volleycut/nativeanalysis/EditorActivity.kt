@@ -11,7 +11,6 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.view.WindowManager
@@ -48,7 +47,15 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.waterfall
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -91,6 +98,8 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
@@ -105,13 +114,18 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontFamily
@@ -137,12 +151,16 @@ import androidx.media3.ui.compose.ContentFrame
 import androidx.media3.ui.compose.SURFACE_TYPE_TEXTURE_VIEW
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ViewModelProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
+import kotlinx.coroutines.NonCancellable
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.max
@@ -195,6 +213,7 @@ class EditorActivity : ComponentActivity() {
         if (durationMs <= 0 || starts.size != ends.size || starts.size != confidence.size) return null
         return EditorSeed(
             sourceUri = sourceUri,
+            draftNamespace = intent.getStringExtra(EXTRA_DRAFT_NAMESPACE),
             displayName = intent.getStringExtra(EXTRA_DISPLAY_NAME) ?: "recording.mp4",
             durationMs = durationMs,
             width = intent.getIntExtra(EXTRA_WIDTH, 0),
@@ -213,6 +232,7 @@ class EditorActivity : ComponentActivity() {
 
     companion object {
         private const val EXTRA_SOURCE_URI = "editor_source_uri"
+        private const val EXTRA_DRAFT_NAMESPACE = "editor_draft_namespace"
         private const val EXTRA_DISPLAY_NAME = "editor_display_name"
         private const val EXTRA_DURATION_MS = "editor_duration_ms"
         private const val EXTRA_WIDTH = "editor_width"
@@ -241,12 +261,14 @@ class EditorActivity : ComponentActivity() {
             val selected = NativeProjectStore.selectedId(context)
                 ?.let { id -> projects.firstOrNull { it.id == id } }
             return (selected?.editorSeed() ?: projects.firstNotNullOfOrNull { it.editorSeed() }
-                ?: EditorProjectStore.load(context))?.let { intentFromSeed(context, it) }
+                ?: EditorProjectStore.load(context)?.takeUnless { EditorDraftSessions.isDeleting(context, it) })
+                ?.let { intentFromSeed(context, it) }
         }
 
         private fun intentFromSeed(context: Context, seed: EditorSeed) =
             Intent(context, EditorActivity::class.java).apply {
                 putExtra(EXTRA_SOURCE_URI, seed.sourceUri)
+                putExtra(EXTRA_DRAFT_NAMESPACE, seed.draftNamespace)
                 putExtra(EXTRA_DISPLAY_NAME, seed.displayName)
                 putExtra(EXTRA_DURATION_MS, seed.durationMs)
                 putExtra(EXTRA_WIDTH, seed.width)
@@ -302,21 +324,21 @@ private fun editorSeedFromResult(result: AnalysisTypes.AnalysisResult) = EditorS
     visualExtractorVersion = NativeFeatureCache.VISUAL_EXTRACTOR_VERSION,
 )
 
-private val Paper = Color(0xFFF8F7EE)
-private val Ink = Color(0xFF17382E)
-private val Orange = Color(0xFFDE7959)
-private val Green = Color(0xFF2F6855)
+internal val Paper = Color(0xFFF8F7EE)
+internal val Ink = Color(0xFF17382E)
+internal val Orange = Color(0xFFDE7959)
+internal val Green = Color(0xFF2F6855)
 private val Acid = Color(0xFFD9EE9E)
-private val PaleGreen = Color(0xFFC8D6CA)
-private val Muted = Color(0xFF65766F)
-private val Rail = Color(0xFFC8D6CA)
+internal val PaleGreen = Color(0xFFC8D6CA)
+internal val Muted = Color(0xFF65766F)
+internal val Rail = Color(0xFFC8D6CA)
 internal val TimelineTrackColor = Color(0xFFE7EBE4)
 internal val TimelineKeptPaddingColor = Color(0xFFC8D6CA)
 internal val TimelineJoinedGapColor = Color(0xFFAAA9A2)
 private val SoftPanel = Color(0xFFF5F8E9)
-private val Danger = Color(0xFFB3261E)
+internal val Danger = Color(0xFFB3261E)
 private val SuppressionRed = Color(0xFFD1242F)
-private val Warning = Color(0xFFE8A317)
+internal val Warning = Color(0xFFE8A317)
 
 internal enum class EditorLayoutMode { COMPACT, DESKTOP }
 private enum class DesktopEditorTab { REVIEW, EXPORT }
@@ -369,8 +391,7 @@ internal fun resizedDesktopSidebarWidth(
     density: Float,
     minWidthDp: Float,
     maxWidthDp: Float,
-): Float = (currentWidthDp + dragDeltaPx / density.coerceAtLeast(0.1f))
-    .coerceIn(minWidthDp, maxWidthDp.coerceAtLeast(minWidthDp))
+): Float = resizedPlayerHeight(currentWidthDp, dragDeltaPx, density, minWidthDp, maxWidthDp)
 
 internal fun editorLayoutMode(widthDp: Int, heightDp: Int): EditorLayoutMode =
     if (widthDp >= 840 && heightDp >= 360) EditorLayoutMode.DESKTOP else EditorLayoutMode.COMPACT
@@ -383,13 +404,6 @@ internal fun timelineNeedsReview(
 
 private fun EditableCut.isModelDisagreement(): Boolean =
     ProductionEnsemble.isDisagreement(agreement)
-
-private fun EditableCut.modelAgreementLabel(): String = when (agreement) {
-    ProductionEnsemble.BOTH_MODELS -> "Found automatically"
-    ProductionEnsemble.ALL_LABELS_V2_ONLY,
-    ProductionEnsemble.PREVIOUS_PRODUCTION_ONLY -> "Needs a quick check"
-    else -> "Suggested clip"
-}
 
 @Composable
 private fun VolleySpliceTheme(content: @Composable () -> Unit) {
@@ -492,7 +506,11 @@ private fun setScoreTrackingPreference(
 ) {
     val seed = project.editorSeed() ?: return
     val store = EditorDraftStore(context, seed)
-    val draft = store.load() ?: EditorMath.newDraft(seed)
+    val draft = when (val restored = store.load()) {
+        EditorDraftLoadResult.Missing -> EditorMath.newDraft(seed)
+        is EditorDraftLoadResult.Restored -> restored.draft
+        EditorDraftLoadResult.Unreadable -> return
+    }
     store.save(draft.copy(
         scoreTracking = draft.scoreTracking.copy(enabled = enabled),
         updatedAtMs = System.currentTimeMillis(),
@@ -547,16 +565,10 @@ private fun setShowAnalysisMeasurements(context: Context, enabled: Boolean) {
 private fun EditorApp(activity: ComponentActivity, initialSeed: EditorSeed?) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val draftSessions = remember(activity) { ViewModelProvider(activity)[EditorDraftSessions::class.java] }
     val initialProjects = remember {
-        var stored = NativeProjectStore.list(context)
+        NativeProjectStore.list(context)
             .map { NativeProjectStore.repairLegacyMetadata(context, it) }
-        if (initialSeed != null && stored.none { it.source.uri == initialSeed.sourceUri }) {
-            NativeProjectStore.fromSeed(context, initialSeed).also {
-                NativeProjectStore.save(context, it)
-                stored = NativeProjectStore.list(context)
-            }
-        }
-        stored
     }
     var projects by remember { mutableStateOf(initialProjects) }
     var selectedProjectId by remember {
@@ -570,6 +582,8 @@ private fun EditorApp(activity: ComponentActivity, initialSeed: EditorSeed?) {
     var selectedSource by remember { mutableStateOf<SourceSelection?>(null) }
     var preparingSource by remember { mutableStateOf(false) }
     var inference by remember { mutableStateOf(InferenceUiState()) }
+    var feedbackImportStatus by remember { mutableStateOf(InferenceUiState()) }
+    var feedbackImportJob by remember { mutableStateOf<Job?>(null) }
     val useCache = true
     // Match the web app: prepare serve markers with every project so the
     // optional scoreboard is ready when the user turns it on in the editor.
@@ -580,6 +594,7 @@ private fun EditorApp(activity: ComponentActivity, initialSeed: EditorSeed?) {
             .getString("rally-model", RallyModels.DEFAULT)?.takeIf(RallyModels::isSupported) ?: RallyModels.DEFAULT)
     }
     var confirmDelete by remember { mutableStateOf<NativeProject?>(null) }
+    var deleteFailure by remember { mutableStateOf<String?>(null) }
     var gameStartMs by remember { mutableLongStateOf(0L) }
     var gameEndMs by remember { mutableLongStateOf(0L) }
     val selectedProject = projects.firstOrNull { it.id == selectedProjectId }
@@ -623,6 +638,29 @@ private fun EditorApp(activity: ComponentActivity, initialSeed: EditorSeed?) {
         if (selectedProjectId != null) creatingNew = false
     }
 
+    LaunchedEffect(initialSeed) {
+        if (initialSeed != null && initialProjects.none { it.source.uri == initialSeed.sourceUri }) {
+            val recovered = withContext(Dispatchers.IO) {
+                // Intent extras alone cannot recreate a deleted project. Only
+                // the matching, still-authoritative legacy record may bootstrap.
+                if (EditorDraftSessions.isDeleting(context, initialSeed) ||
+                    EditorProjectStore.load(context)?.sourceRevision != initialSeed.sourceRevision
+                ) null else {
+                    if (NativeProjectStore.list(context).none { it.source.uri == initialSeed.sourceUri }) {
+                        NativeProjectStore.save(context, NativeProjectStore.fromSeed(context, initialSeed))
+                    }
+                    NativeProjectStore.list(context)
+                }
+            }
+            if (recovered != null) {
+                projects = recovered
+                selectedProjectId = recovered.firstOrNull { it.source.uri == initialSeed.sourceUri }?.id
+                NativeProjectStore.setSelectedId(context, selectedProjectId)
+                creatingNew = selectedProjectId == null
+            }
+        }
+    }
+
     val sourcePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -653,7 +691,7 @@ private fun EditorApp(activity: ComponentActivity, initialSeed: EditorSeed?) {
                             displayName = source.name,
                             source = source,
                             media = media,
-                            roi = AnalysisEngine.inferRoi(source.name),
+                            roi = AnalysisTypes.Roi.fullFrame(),
                         )
                     }
                     selectedSource = prepared
@@ -677,22 +715,27 @@ private fun EditorApp(activity: ComponentActivity, initialSeed: EditorSeed?) {
         if (uris.isNotEmpty()) {
             preparingSource = true
             inference = InferenceUiState(
+                running = true,
                 stage = "importing",
                 detail = "Opening ${if (uris.size == 1) "your saved project" else "${uris.size} saved projects"}",
             )
-            scope.launch {
+            feedbackImportStatus = inference
+            feedbackImportJob = scope.launch {
                 val results = uris.mapIndexed { index, uri ->
                     inference = InferenceUiState(
+                        running = true,
                         stage = "importing",
                         detail = "Importing ${index + 1} of ${uris.size} · ${sourceDisplayName(context, uri)}",
                     )
+                    feedbackImportStatus = inference
                     uri to withContext(Dispatchers.IO) {
                         runCatching {
                             val text = context.contentResolver.openInputStream(uri)
                                 ?.bufferedReader()?.use { it.readText() }
                                 ?: error("Could not open that saved project")
+                            currentCoroutineContext().ensureActive()
                             ModelFeedbackImporter.import(context, text)
-                        }
+                        }.onFailure { if (it is CancellationException) throw it }
                     }
                 }
                 preparingSource = false
@@ -733,7 +776,10 @@ private fun EditorApp(activity: ComponentActivity, initialSeed: EditorSeed?) {
                         },
                     )
                 }
+                feedbackImportStatus = inference
             }
+        } else {
+            feedbackImportStatus = InferenceUiState(detail = "Project backup import cancelled. Your saved edits are unchanged.")
         }
     }
     val relinkPicker = rememberLauncherForActivityResult(
@@ -844,7 +890,9 @@ private fun EditorApp(activity: ComponentActivity, initialSeed: EditorSeed?) {
                             else ServingSideAnalysisStatus.DISABLED,
                         ) ?: opened
                     }
+                    val savedReview = opened.editorSeed()?.let { draftSessions.save(EditorDraftStore(context, it)) }
                     withContext(Dispatchers.IO) {
+                        savedReview?.get()?.let { throw it }
                         setScoreTrackingPreference(context, opened, analyzeServingSide)
                     }
                     selectedProjectId = opened.id
@@ -896,8 +944,7 @@ private fun EditorApp(activity: ComponentActivity, initialSeed: EditorSeed?) {
                         detail = "Waiting to find the rallies",
                     )
                     reloadProjects(queued.id)
-                    if (Build.VERSION.SDK_INT >= 33 &&
-                        context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    if (context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                     ) notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
                     ProjectAnalysisService.enqueue(context, queued.id)
                 }
@@ -944,6 +991,9 @@ private fun EditorApp(activity: ComponentActivity, initialSeed: EditorSeed?) {
                 }
                 if (intent?.action != ProjectAnalysisService.ACTION_UPDATE) return
                 val projectId = intent.getStringExtra(ProjectAnalysisService.EXTRA_PROJECT_ID) ?: return
+                if (intent.getStringExtra(ProjectAnalysisService.EXTRA_STAGE) == "delete-failed") {
+                    deleteFailure = intent.getStringExtra(ProjectAnalysisService.EXTRA_DETAIL) ?: "Please retry deleting the project."
+                }
                 if (intent.getBooleanExtra(ProjectAnalysisService.EXTRA_PERFORMANCE, false)) {
                     if (projectId == selectedProjectId) {
                         inference = inference.copy(
@@ -1022,7 +1072,16 @@ private fun EditorApp(activity: ComponentActivity, initialSeed: EditorSeed?) {
             confirmButton = {
                 TextButton(onClick = {
                     val nextId = projects.firstOrNull { it.id != deleting.id }?.id
-                    ProjectAnalysisService.delete(context, deleting.id)
+                    // Marks the project before any lifecycle reload and owns the
+                    // fence until the service acknowledges actual deletion.
+                    val deletion = draftSessions.deleteProject(context, deleting)
+                    scope.launch {
+                        val error = withContext(Dispatchers.IO) { deletion.get() }
+                        if (error != null) {
+                            deleteFailure = error.message ?: "Please retry deleting the project."
+                            reloadProjects(deleting.id, preserveNewProject = false)
+                        }
+                    }
                     projects = projects.filterNot { it.id == deleting.id }
                     selectedProjectId = nextId
                     NativeProjectStore.setSelectedId(context, nextId)
@@ -1032,6 +1091,15 @@ private fun EditorApp(activity: ComponentActivity, initialSeed: EditorSeed?) {
                 }) { Text("Delete", color = Danger) }
             },
             dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text("Cancel") } },
+        )
+    }
+
+    deleteFailure?.let { detail ->
+        AlertDialog(
+            onDismissRequest = { deleteFailure = null },
+            title = { Text("Project could not be deleted") },
+            text = { Text(detail) },
+            confirmButton = { TextButton(onClick = { deleteFailure = null }) { Text("Close") } },
         )
     }
 
@@ -1077,8 +1145,8 @@ private fun EditorApp(activity: ComponentActivity, initialSeed: EditorSeed?) {
     }
     val guidedTourTargets = remember { GuidedTourTargets() }
     var guidedTourRestartSignal by remember { mutableIntStateOf(0) }
-    val projectControls: @Composable (EditorProjectSummary?, (() -> Unit)?) -> Unit =
-        { editorSummary, onOpenEditorSettings ->
+    val projectHeader: @Composable (EditorProjectSummary?, (() -> Unit)?, Boolean, () -> Unit) -> Unit =
+        { editorSummary, onOpenEditorSettings, selectorOnly, beforeChange ->
         ProjectHeaderBar(
             projects = projects,
             selected = selectedProject,
@@ -1088,6 +1156,7 @@ private fun EditorApp(activity: ComponentActivity, initialSeed: EditorSeed?) {
             exportStatuses = exportStatuses,
             editorSummary = editorSummary,
             onSelect = { project ->
+                beforeChange()
                 selectedProjectId = project.id
                 NativeProjectStore.setSelectedId(context, project.id)
                 creatingNew = false
@@ -1096,6 +1165,7 @@ private fun EditorApp(activity: ComponentActivity, initialSeed: EditorSeed?) {
                 relinkFailed = false
             },
             onNew = {
+                beforeChange()
                 creatingNew = true
                 selectedProjectId = null
                 NativeProjectStore.setSelectedId(context, null)
@@ -1108,7 +1178,7 @@ private fun EditorApp(activity: ComponentActivity, initialSeed: EditorSeed?) {
                 relinkMessage = null
                 relinkFailed = false
             },
-            onDelete = { selectedProject?.let { confirmDelete = it } },
+            onDelete = { beforeChange(); selectedProject?.let { confirmDelete = it } },
             onRestartTour = {
                 GuidedTourStore.restart(
                     context,
@@ -1118,7 +1188,11 @@ private fun EditorApp(activity: ComponentActivity, initialSeed: EditorSeed?) {
             },
             guidedTourTargets = guidedTourTargets,
             onOpenSettings = onOpenEditorSettings ?: { showSettings = true },
+            selectorOnly = selectorOnly,
         )
+    }
+    val projectControls: @Composable (EditorProjectSummary?, (() -> Unit)?) -> Unit = { summary, settings ->
+        projectHeader(summary, settings, false, {})
     }
 
     if (creatingNew || selectedProject == null) {
@@ -1205,13 +1279,77 @@ private fun EditorApp(activity: ComponentActivity, initialSeed: EditorSeed?) {
             val store = remember(selectedProject.id, currentSeed.sourceRevision) {
                 EditorDraftStore(context, currentSeed)
             }
-            val restored = remember(selectedProject.id, currentSeed.sourceRevision) { store.load() }
-            EditorScreen(
+            var restored by remember(selectedProject.id, currentSeed.sourceRevision) {
+                mutableStateOf<EditorDraftLoadResult?>(null)
+            }
+            var persistence by remember { mutableStateOf<EditorDraftSession?>(null) }
+            var resetFailed by remember { mutableStateOf(false) }
+            suspend fun openReview(retry: Boolean = false) {
+                val session = withContext(Dispatchers.IO) {
+                    if (retry) persistence?.retry()?.get()
+                    draftSessions.openProject(context, selectedProject, store, EditorMath.newDraft(currentSeed)) { draft ->
+                        PortableReviewPreferences.onOpen(draft,
+                            context.getSharedPreferences("video-export-settings", Context.MODE_PRIVATE)
+                                .getBoolean("fadeScoreOverlay", draft.fadeScoreOverlay))
+                    }
+                }
+                if (session == null && withContext(Dispatchers.IO) {
+                    EditorDraftSessions.isDeleting(context, selectedProject.id) || !NativeProjectStore.exists(context, selectedProject.id)
+                }) {
+                    reloadProjects(preserveNewProject = false)
+                    return
+                }
+                persistence = session
+                restored = if (session == null || session.failure.value is UnreadableEditorDraftException) {
+                    EditorDraftLoadResult.Unreadable
+                } else EditorDraftLoadResult.Restored(session.draft.value)
+            }
+            LaunchedEffect(store) { openReview() }
+            if (restored == null) {
+                ProjectShell(projectControls = { projectControls(null, null) }) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+            } else if (restored == EditorDraftLoadResult.Unreadable) {
+                ProjectShell(projectControls = { projectControls(null, null) }) {
+                    DraftRecoveryPanel(
+                        onRetry = { scope.launch { openReview(retry = true) } },
+                        onImport = {
+                            feedbackImportStatus = InferenceUiState()
+                            feedbackImportPicker.launch(arrayOf("application/json", "text/json"))
+                        },
+                        onReset = {
+                            scope.launch {
+                                val result = withContext(NonCancellable + Dispatchers.IO) {
+                                    draftSessions.resetUnreadable(store)
+                                }
+                                resetFailed = result == EditorDraftLoadResult.Unreadable
+                                if (!resetFailed) {
+                                    persistence = null
+                                    openReview()
+                                }
+                            }
+                        },
+                        resetFailed = resetFailed,
+                        importing = feedbackImportStatus.running,
+                        importMessage = feedbackImportStatus.detail.takeIf(String::isNotBlank),
+                        importError = feedbackImportStatus.error,
+                        onCancelImport = {
+                            feedbackImportJob?.cancel()
+                            preparingSource = false
+                            feedbackImportStatus = InferenceUiState(
+                                detail = "Project backup import cancelled. Your saved edits are unchanged. Backups already imported remain in the project list.",
+                            )
+                            inference = feedbackImportStatus
+                            reloadProjects(selectedProject.id, preserveNewProject = false)
+                        },
+                    )
+                }
+            } else EditorScreen(
                 activity = activity,
                 project = selectedProject,
                 seed = currentSeed,
-                store = store,
-                initialDraft = restored ?: EditorMath.newDraft(currentSeed),
+                persistence = checkNotNull(persistence),
+                onDraftUnreadable = { restored = EditorDraftLoadResult.Unreadable },
                 analysisRunning = queueCount > 0,
                 displayAnalysisMeasurements = displayAnalysisMeasurements,
                 onDisplayAnalysisMeasurements = { enabled ->
@@ -1238,11 +1376,78 @@ private fun EditorApp(activity: ComponentActivity, initialSeed: EditorSeed?) {
                     relinkTargetId = selectedProject.id
                     relinkPicker.launch(arrayOf("video/*"))
                 },
-                sourceControls = projectControls,
+                projectSelector = { beforeChange -> projectHeader(null, null, true, beforeChange) },
+                onRestartTour = {
+                    GuidedTourStore.restart(context, GuidedTourStage.EDITOR)
+                    guidedTourRestartSignal++
+                },
                 guidedTourTargets = guidedTourTargets,
                 guidedTourRestartSignal = guidedTourRestartSignal,
             )
         }
+    }
+}
+
+@Composable
+internal fun DraftRecoveryPanel(
+    onRetry: () -> Unit,
+    onImport: () -> Unit,
+    onReset: () -> Unit,
+    resetFailed: Boolean,
+    importing: Boolean,
+    importMessage: String?,
+    importError: String?,
+    onCancelImport: () -> Unit,
+) {
+    var confirmReset by remember { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("Saved edits could not be opened", style = MaterialTheme.typography.titleLarge)
+        Text("Your saved edits are unchanged. Try again, or import an exported project backup to recover your review as a separate project.")
+        if (resetFailed) Text("The saved review could not be removed. It is still protected. Try again when device storage is available.", color = Danger)
+        if (importMessage != null) Text(
+            importMessage,
+            modifier = Modifier.testTag("draft-recovery-import-status").semantics { liveRegion = LiveRegionMode.Polite },
+        )
+        if (importError != null) Text(
+            "Project backup could not be imported: $importError",
+            color = Danger,
+            modifier = Modifier.testTag("draft-recovery-import-error").semantics { liveRegion = LiveRegionMode.Polite },
+        )
+        if (importing) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().testTag("draft-recovery-import-progress"))
+            OutlinedButton(onClick = onCancelImport, modifier = Modifier.testTag("draft-recovery-cancel-import")) {
+                Text("Cancel import")
+            }
+        }
+        OutlinedButton(onClick = onRetry, enabled = !importing, modifier = Modifier.testTag("draft-recovery-retry")) {
+            Text("Try again")
+        }
+        OutlinedButton(onClick = onImport, enabled = !importing, modifier = Modifier.testTag("draft-recovery-import")) {
+            Text("Import project backup")
+        }
+        OutlinedButton(
+            onClick = { confirmReset = true },
+            enabled = !importing,
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = Danger),
+            modifier = Modifier.testTag("draft-recovery-reset"),
+        ) { Text("Reset saved review") }
+    }
+    if (confirmReset) {
+        AlertDialog(
+            onDismissRequest = { confirmReset = false },
+            title = { Text("Discard saved edits?") },
+            text = { Text("This permanently removes the unreadable review and starts from the original analysis. Keep it if you want to recover it with a compatible app version or a backup.") },
+            confirmButton = {
+                TextButton(
+                    onClick = { confirmReset = false; onReset() },
+                    colors = ButtonDefaults.textButtonColors(contentColor = Danger),
+                    modifier = Modifier.testTag("draft-recovery-confirm-reset"),
+                ) { Text("Discard edits and reset") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmReset = false }) { Text("Keep saved edits") }
+            },
+        )
     }
 }
 
@@ -1261,20 +1466,57 @@ private fun ProjectHeaderBar(
     onRestartTour: () -> Unit,
     guidedTourTargets: GuidedTourTargets? = null,
     onOpenSettings: () -> Unit,
+    selectorOnly: Boolean = false,
 ) {
     var expanded by remember { mutableStateOf(false) }
     var projectMenuExpanded by remember { mutableStateOf(false) }
+    if (selectorOnly) {
+        BoxWithConstraints {
+        val deleteWidth = if (selected != null && !creatingNew) 44.dp else 0.dp
+        val selectorMaximumWidth = (maxWidth - deleteWidth).coerceAtLeast(0.dp)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.widthIn(max = selectorMaximumWidth)) {
+            OutlinedButton(onClick = { expanded = true },
+                modifier = Modifier.heightIn(min = 44.dp).testTag("editor-project-selector")
+                    .semantics { contentDescription = "Select project" },
+                shape = RoundedCornerShape(6.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp)) {
+                Column(Modifier.weight(1f, fill = false).testTag("editor-project-label"), horizontalAlignment = Alignment.Start) {
+                    Text(selected?.source?.name ?: "Projects", maxLines = 1,
+                        overflow = TextOverflow.Ellipsis, fontSize = 12.sp, lineHeight = 16.sp, textAlign = TextAlign.Start)
+                }
+                Text("▾", Modifier.padding(start = 6.dp).width(14.dp).testTag("editor-project-chevron"),
+                    fontSize = 14.sp, color = Ink)
+            }
+            DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+                DropdownMenuItem(text = { Text("Start a new video…") }, onClick = { expanded = false; onNew() })
+                projects.forEach { project ->
+                    DropdownMenuItem(text = { Column {
+                        Text(project.source.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("${RallyModels.shortLabel(project.modelId)} - ${projectStatusLabel(project, exportStatuses[project.id])}",
+                            color = Muted, fontSize = 12.sp)
+                    } },
+                        modifier = Modifier.semantics { this.selected = project.id == selected?.id },
+                        onClick = { expanded = false; onSelect(project) })
+                }
+            }
+        }
+        if (selected != null && !creatingNew) {
+            IconButton(onClick = onDelete, modifier = Modifier.size(44.dp).testTag("editor-delete-project")) {
+                Icon(painterResource(R.drawable.ic_delete), contentDescription = "Delete current project",
+                    tint = Muted, modifier = Modifier.size(20.dp))
+            }
+        }
+        }
+        }
+        return
+    }
     val context = LocalContext.current
     val versionName = remember(context) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            context.packageManager.getPackageInfo(
-                context.packageName,
-                PackageManager.PackageInfoFlags.of(0),
-            ).versionName
-        } else {
-            @Suppress("DEPRECATION")
-            context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        } ?: "unknown"
+        context.packageManager.getPackageInfo(
+            context.packageName,
+            PackageManager.PackageInfoFlags.of(0),
+        ).versionName ?: "unknown"
     }
     Surface(
         color = Paper,
@@ -1301,7 +1543,7 @@ private fun ProjectHeaderBar(
                             )
                             OutlinedButton(
                                 onClick = { expanded = true },
-                                modifier = Modifier.fillMaxWidth().height(32.dp),
+                                modifier = Modifier.fillMaxWidth().height(32.dp).testTag("project-selector"),
                                 shape = RoundedCornerShape(5.dp),
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                             ) {
@@ -1315,6 +1557,7 @@ private fun ProjectHeaderBar(
                         }
                         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
                             DropdownMenuItem(
+                                modifier = Modifier.testTag("new-project"),
                                 text = { Text("＋ Start a new video…") },
                                 onClick = { expanded = false; onNew() },
                             )
@@ -1456,7 +1699,7 @@ private fun ProjectHeaderBar(
                         )
                         OutlinedButton(
                             onClick = { expanded = true },
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().testTag("project-selector"),
                             shape = RoundedCornerShape(6.dp),
                         ) {
                             Text(
@@ -1469,6 +1712,7 @@ private fun ProjectHeaderBar(
                     }
                     DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
                         DropdownMenuItem(
+                            modifier = Modifier.testTag("new-project"),
                             text = { Text("＋ Start a new video…") },
                             onClick = { expanded = false; onNew() },
                         )
@@ -1540,6 +1784,30 @@ private fun HeaderStat(value: String, label: String) {
     ) {
         Text(value, color = Ink, fontFamily = FontFamily.Monospace, fontSize = 12.sp, fontWeight = FontWeight.Bold)
         Text(label, color = Muted, fontSize = 8.sp, lineHeight = 9.sp, maxLines = 1)
+    }
+}
+
+@Composable
+private fun EditorHeaderReview(label: String, count: Int, onClick: () -> Unit, modifier: Modifier) {
+    Button(onClick = onClick, enabled = count > 0,
+        modifier = modifier.heightIn(min = 48.dp).widthIn(min = 44.dp),
+        shape = RoundedCornerShape(5.dp), contentPadding = PaddingValues(horizontal = 5.dp, vertical = 3.dp),
+        colors = ButtonDefaults.buttonColors(containerColor = Acid, contentColor = Ink,
+            disabledContainerColor = SoftPanel, disabledContentColor = Muted)) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(count.toString(), fontSize = 11.sp, lineHeight = 13.sp, fontWeight = FontWeight.SemiBold)
+            Text(label.replace(" ", "\n"), fontSize = 9.sp, lineHeight = 10.sp,
+                textAlign = TextAlign.Center, maxLines = 2)
+        }
+    }
+}
+
+@Composable
+private fun EditorHeaderValue(value: String, label: String, modifier: Modifier) {
+    Column(modifier.width(52.dp).heightIn(min = 48.dp), horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center) {
+        Text(value, fontSize = 12.sp, lineHeight = 14.sp, fontWeight = FontWeight.SemiBold)
+        Text(label, fontSize = 11.sp, lineHeight = 12.sp, textAlign = TextAlign.Center, maxLines = 2)
     }
 }
 
@@ -1671,6 +1939,11 @@ private fun cleanupLabel(policy: SuppressionPolicyEngine.Policy): String = when 
 
 @Composable
 private fun EditorSettingsDialog(
+    tracking: ScoreTracking,
+    onTeamNamesChange: (String, String) -> Unit,
+    savingProject: Boolean,
+    onSaveProject: () -> Unit,
+    onResetProject: () -> Unit,
     cleanupSupported: Boolean,
     cleanupAvailable: Boolean,
     cleanupPreparing: Boolean,
@@ -1687,10 +1960,13 @@ private fun EditorSettingsDialog(
     onJoinGap: (Long) -> Unit,
     onReviewThreshold: (Float) -> Unit,
     onDisplayAnalysisMeasurements: (Boolean) -> Unit,
+    onRestartTour: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
     var storeError by remember { mutableStateOf(false) }
+    var firstName by rememberSaveable { mutableStateOf(tracking.team1Name) }
+    var secondName by rememberSaveable { mutableStateOf(tracking.team2Name) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Settings") },
@@ -1699,6 +1975,24 @@ private fun EditorSettingsDialog(
                 Modifier.heightIn(max = 560.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
+                Text("PROJECT SETTINGS", color = Orange, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                OutlinedTextField(firstName, { value ->
+                    firstName = value
+                    if (value.isNotBlank()) onTeamNamesChange(value, secondName.ifBlank { tracking.team2Name })
+                }, label = { Text("Team 1") }, singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("settings-team-1-input"))
+                OutlinedTextField(secondName, { value ->
+                    secondName = value
+                    if (value.isNotBlank()) onTeamNamesChange(firstName.ifBlank { tracking.team1Name }, value)
+                }, label = { Text("Team 2") }, singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("settings-team-2-input"))
+                OutlinedButton(onClick = onSaveProject, enabled = !savingProject,
+                    modifier = Modifier.fillMaxWidth().testTag("settings-save-project")) {
+                    Text(if (savingProject) "Saving project…" else "Save project")
+                }
+                OutlinedButton(onClick = onResetProject,
+                    modifier = Modifier.fillMaxWidth().testTag("settings-reset-project")) { Text("Start this review over", color = Danger) }
+                HorizontalDivider(color = Rail)
                 Text("DISPLAY", color = Orange, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 UiScaleControl()
                 HorizontalDivider(color = Rail)
@@ -1761,6 +2055,10 @@ private fun EditorSettingsDialog(
                     onCheckedChange = onDisplayAnalysisMeasurements,
                 )
                 HorizontalDivider(color = Rail)
+                Text("Version ${BuildConfig.VERSION_NAME}", color = Muted, fontSize = 12.sp,
+                    modifier = Modifier.testTag("settings-app-version"))
+                OutlinedButton(onClick = onRestartTour,
+                    modifier = Modifier.fillMaxWidth().testTag("settings-reset-tutorial")) { Text("Reset tutorial") }
                 Text("Enjoying VolleySplice? A Google Play rating helps other volleyball players find it.")
                 OutlinedButton(
                     onClick = {
@@ -2778,8 +3076,8 @@ private fun EditorScreen(
     activity: ComponentActivity,
     project: NativeProject,
     seed: EditorSeed,
-    store: EditorDraftStore,
-    initialDraft: EditorDraft,
+    persistence: EditorDraftSession,
+    onDraftUnreadable: () -> Unit,
     analysisRunning: Boolean,
     displayAnalysisMeasurements: Boolean,
     onDisplayAnalysisMeasurements: (Boolean) -> Unit,
@@ -2792,7 +3090,8 @@ private fun EditorScreen(
     relinkFailed: Boolean,
     onProjectUpdated: (NativeProject) -> Unit,
     onRelink: () -> Unit,
-    sourceControls: @Composable (EditorProjectSummary, () -> Unit) -> Unit,
+    projectSelector: @Composable (() -> Unit) -> Unit,
+    onRestartTour: () -> Unit,
     guidedTourTargets: GuidedTourTargets,
     guidedTourRestartSignal: Int,
 ) {
@@ -2801,38 +3100,65 @@ private fun EditorScreen(
     val exportPreferences = remember(context) {
         context.getSharedPreferences("video-export-settings", Context.MODE_PRIVATE)
     }
-    var draft by remember {
-        mutableStateOf(initialDraft.copy(
-            fadeScoreOverlay = exportPreferences.getBoolean("fadeScoreOverlay", initialDraft.fadeScoreOverlay),
-        ))
-    }
-    var selectedId by remember { mutableStateOf(initialDraft.cuts.firstOrNull()?.id.orEmpty()) }
-    var playbackPositionMs by remember { mutableLongStateOf(seed.gameStartMs) }
+    val exportRequests = remember(activity) { ViewModelProvider(activity)[PendingEditorExports::class.java] }
+    val exportRequestStore = remember(context) { PendingEditorExportStore(context.filesDir) }
+    val exportContext = context.applicationContext
+    val draft by persistence.draft
+    var selectedId by rememberSaveable(project.id) { mutableStateOf(draft.cuts.firstOrNull()?.id.orEmpty()) }
+    var playbackPositionMs by rememberSaveable(project.id) { mutableLongStateOf(seed.gameStartMs) }
     var isPlaying by remember { mutableStateOf(false) }
     var previewEndMs by remember { mutableStateOf<Long?>(null) }
-    var message by remember { mutableStateOf("") }
+    var message by remember { mutableStateOf(PortableReviewPreferences.notice(draft)) }
+    val draftSaveError = persistence.failure.value?.message
+    var savingBeforeRelink by remember { mutableStateOf(false) }
+
+    suspend fun saveReview(candidate: EditorDraft): Boolean {
+        val result = persistence.request(candidate)
+        val failure = withContext(Dispatchers.IO) { result.get() }
+        if (failure is UnreadableEditorDraftException) onDraftUnreadable()
+        return failure == null
+    }
+
+    fun saveAndRelink() {
+        if (savingBeforeRelink) return
+        savingBeforeRelink = true
+        scope.launch {
+            try {
+                // Edits can continue while the disk write is running. Relink
+                // only after the most recent review has actually been saved.
+                while (true) {
+                    val candidate = draft
+                    if (!saveReview(candidate)) return@launch
+                    if (candidate == draft) break
+                }
+                onRelink()
+            } finally { savingBeforeRelink = false }
+        }
+    }
     var exportState by remember(project.id) {
         mutableStateOf(
             ExportService.statusForProject(project.id)?.toUiState()
                 ?: project.persistedExportUiState(),
         )
     }
-    var pendingExportIntervals by remember { mutableStateOf<List<FinalCutInterval>?>(null) }
-    var feedbackExporting by remember { mutableStateOf(false) }
+    val feedbackExporting = exportRequests.busy
+    var feedbackSaveError by remember { mutableStateOf<String?>(null) }
     var confirmReset by remember { mutableStateOf(false) }
     var showRatingPrompt by remember { mutableStateOf(AppRating.hasPendingPrompt(context)) }
     var selectedSuggestionId by remember { mutableStateOf<String?>(null) }
     var suppressionPreparing by remember { mutableStateOf(false) }
     var showEditorSettings by remember { mutableStateOf(false) }
-    var showProjectOptions by remember { mutableStateOf(false) }
     var selectedScoreMarkerId by remember { mutableStateOf<String?>(null) }
     var showYouTubeChapters by remember { mutableStateOf(false) }
     var youtubeChaptersStatus by remember { mutableStateOf<String?>(null) }
-    var pendingYouTubeChaptersText by remember { mutableStateOf<String?>(null) }
     var desktopTab by remember(project.id) { mutableStateOf(DesktopEditorTab.REVIEW) }
     val desktopLayoutPreferences = remember(context) {
         context.getSharedPreferences(EDITOR_LAYOUT_PREFERENCES, Context.MODE_PRIVATE)
     }
+    var rallyLayout by rememberSaveable(project.id) { mutableStateOf(true) }
+    val rallyWorkspace = rememberSaveable(project.id, saver = RallyWorkspaceState.Saver) { RallyWorkspaceState() }
+    val compactEditorScroll = rememberScrollState()
+    var showRallyExport by rememberSaveable(project.id) { mutableStateOf(false) }
     var compactPlayerHeightDp by remember {
         mutableFloatStateOf(
             desktopLayoutPreferences.getFloat(
@@ -2888,133 +3214,71 @@ private fun EditorScreen(
             .apply()
     }
 
-    val player = remember {
+    val player = remember(project.id) {
         ExoPlayer.Builder(context).build().apply {
             setSeekParameters(SeekParameters.EXACT)
-            setMediaItem(MediaItem.fromUri(seed.sourceUri))
+            // Set the start position with the item, before preparation changes its timeline.
+            setMediaItem(MediaItem.fromUri(seed.sourceUri), playbackPositionMs)
             prepare()
-            seekTo(seed.gameStartMs)
         }
     }
-    val sortedCuts = draft.cuts.sortedWith(compareBy<EditableCut> { it.keepStartMs }.thenBy { it.keepEndMs })
-    val finalMaterialization = EditorMath.materialize(draft, seed.suppression)
-    val finalIntervals = finalMaterialization.intervals
-    val pendingConfidenceReviewCutIds = sortedCuts.asSequence()
-        .filter { cut ->
-            cut.origin == CutOrigin.INFERRED && cut.included &&
-                cut.id !in draft.reviewedCutIds &&
-                (cut.isModelDisagreement() || cut.confidence < draft.confidenceReviewThreshold)
-        }
-        .map { it.id }
-        .toSet()
-    val editableRallies = EditorMath.editableRallyGroups(
-        sortedCuts,
-        finalIntervals,
-        draft.scoreTracking.serveMarkers.takeIf { draft.scoreTracking.enabled }.orEmpty(),
-        pendingConfidenceReviewCutIds,
-    )
+    val derived = remember(draft, seed.suppression, seed.gameStartMs, seed.gameEndMs) {
+        EditorDerivedState(draft, seed.suppression, seed.gameStartMs, seed.gameEndMs)
+    }
+    val sortedCuts = derived.sortedCuts
+    val finalIntervals = derived.finalIntervals
+    val editableRallies = derived.editableRallies
+    val effectiveIds = derived.effectiveIds
+    val effectiveRallies = derived.effectiveRallies
+    val excludedScoreRallyIds = derived.excludedScoreRallyIds
+    val scoreRallyRanges = derived.scoreRallyRanges
+    val preparedScoreOverlay = derived.preparedScoreOverlay
+    val visibleIgnoredIntervals = derived.visibleIgnoredIntervals
+    val activeSuggestions = derived.activeSuggestions
+    val appliedSuggestionIds = derived.appliedSuggestionIds
+    val userRemovedSuggestionIds = derived.userRemovedSuggestionIds
+    val userRemovedCleanupCutIds = derived.userRemovedCleanupCutIds
+    val pendingCleanupReview = derived.pendingCleanupReview
+    val lowConfidence = derived.lowConfidence
+    val pendingReview = derived.pendingReview
+    val reviewableServeReviews = derived.reviewableServeReviews
+    val reviewAttentionCount = derived.reviewAttentionCount
+    val rallyQueue = derived.rallyQueue
+    val reviewAttentionBreakdown = derived.reviewAttentionBreakdown
+    val totalFinalMs = derived.totalFinalMs
+    val leftOutRallyCount = derived.leftOutRallyCount
     val selectedRally = editableRallies.firstOrNull { selectedId in it.cutIds }
         ?: editableRallies.firstOrNull()
     val selected = selectedRally?.asEditableCut()
     val selectedIndex = selectedRally?.let { editableRallies.indexOf(it) } ?: -1
-    val effectiveIds = EditorMath.effectiveKeptIds(draft, seed.suppression)
-    val effectiveRallies = editableRallies.filter { rally -> rally.cutIds.any { it in effectiveIds } }
-    val excludedScoreRallyIds = draft.cuts.asSequence()
-        .filter { it.origin == CutOrigin.INFERRED && (!it.included || it.id !in effectiveIds) }
-        .map { it.id }
-        .toSet()
-    val scoreRallyRanges = draft.cuts.filter {
-        it.included && (it.origin == CutOrigin.MANUAL || it.id in effectiveIds)
-    }.map { ScoreRallyRange(it.coreStartMs, it.coreEndMs, it.keepStartMs, it.keepEndMs) }
-    val scoreMergedRanges = finalIntervals.map { ScoreMergedRange(it.startMs, it.endMs) }
-    val preparedScoreOverlay = ScoreOverlay.prepare(
-        draft.scoreTracking,
-        draft.ignoredIntervals,
-        excludedScoreRallyIds,
-        scoreRallyRanges,
-        scoreMergedRanges,
-    )
-    val scoreEffectiveTimestampMs = ScoreReducer.scoreBoundaryTimestamp(
-        playbackPositionMs,
-        preparedScoreOverlay.rallyRanges,
-        preparedScoreOverlay.tracking,
-        preparedScoreOverlay.mergedRanges,
-    )
-    val visibleScore = ScoreReducer.deriveAt(preparedScoreOverlay.tracking, scoreEffectiveTimestampMs)
-    val scoreEffectiveServeId = preparedScoreOverlay.tracking.serveMarkers
-        .sortedWith(compareBy<ServeMarker> { it.timestampMs }.thenBy { it.id })
-        .lastOrNull { it.timestampMs <= scoreEffectiveTimestampMs }
-        ?.id
+    val scoreEffectiveTimestampMs = remember(playbackPositionMs, preparedScoreOverlay) {
+        ScoreReducer.scoreBoundaryTimestamp(
+            playbackPositionMs,
+            preparedScoreOverlay.rallyRanges,
+            preparedScoreOverlay.tracking,
+            preparedScoreOverlay.mergedRanges,
+        )
+    }
+    val visibleScore = remember(preparedScoreOverlay.tracking, scoreEffectiveTimestampMs) {
+        ScoreReducer.deriveAt(preparedScoreOverlay.tracking, scoreEffectiveTimestampMs)
+    }
+    val scoreEffectiveServeId = derived.orderedServeMarkers
+        .lastOrNull { it.timestampMs <= scoreEffectiveTimestampMs }?.id
     LaunchedEffect(scoreEffectiveServeId) {
         if (scoreEffectiveServeId != null) selectedScoreMarkerId = scoreEffectiveServeId
     }
-    val visibleIgnoredIntervals = draft.ignoredIntervals.filter {
-        it.endMs > seed.gameStartMs && it.startMs < seed.gameEndMs
-    }
-    val activeSuggestions = EditorMath.activeSuggestions(draft, seed.suppression)
-    val appliedSuggestionIds = activeSuggestions.filter {
-        EditorMath.suggestionEffectiveDecision(draft, it) == SuppressionDecision.SUPPRESS
-    }.map { it.fragmentId() }.toSet()
-    val userRemovedSuggestionIds = activeSuggestions.filter { suggestion ->
-        draft.suppressionDecisionOverrides[suggestion.logicalId()] == SuppressionDecision.SUPPRESS
-    }.mapTo(mutableSetOf()) { it.fragmentId() }
-    val userRemovedCleanupCutIds = sortedCuts.filter { cut ->
-        cut.id !in effectiveIds && activeSuggestions.any { suggestion ->
-            suggestion.fragmentId() in userRemovedSuggestionIds &&
-                cut.coreStartMs < suggestion.endMs() && suggestion.startMs() < cut.coreEndMs
-        }
-    }.mapTo(mutableSetOf()) { it.id }
-    val reviewableCleanupSuggestions = activeSuggestions.filter { suggestion ->
-        EditorMath.firstReviewableTime(
-            suggestion.startMs(),
-            suggestion.endMs(),
-            visibleIgnoredIntervals,
-        ) != null
-    }
-    val pendingCleanupReview = reviewableCleanupSuggestions.filter { suggestion ->
-        suggestion.logicalId() !in draft.suppressionDecisionOverrides
-    }
     val selectedSuggestion = activeSuggestions.firstOrNull { it.fragmentId() == selectedSuggestionId }
-    val selectedClipSuggestion = selectedSuggestion ?: selectedRally?.let { rally ->
+        .takeIf { selectedRally?.cuts?.none { it.editableGroupId != null } != false }
+    val selectedClipSuggestion = selectedSuggestion ?: selectedRally?.takeIf { rally ->
+        rally.cuts.none { it.editableGroupId != null }
+    }?.let { rally ->
         activeSuggestions.firstOrNull { suggestion ->
             rally.cuts.any { cut ->
                 cut.coreStartMs < suggestion.endMs() && suggestion.startMs() < cut.coreEndMs
             }
         }
     }
-    val lowConfidence = editableRallies.filter { rally ->
-        rally.cuts.any {
-            it.origin == CutOrigin.INFERRED && it.included && it.id in effectiveIds &&
-                (it.isModelDisagreement() || it.confidence < draft.confidenceReviewThreshold)
-        }
-    }
-    val pendingReview = lowConfidence
-        .filter { rally -> rally.cutIds.any { it !in draft.reviewedCutIds } }
-        .filter { rally ->
-            EditorMath.firstReviewableTime(
-                rally.keepStartMs,
-                rally.keepEndMs,
-                visibleIgnoredIntervals,
-            ) != null
-        }
-    val reviewableServeReviews = preparedScoreOverlay.tracking.serveMarkers
-        .filter { marker ->
-            marker.side == ServingSide.REVIEW &&
-                !EditorMath.isTimestampIgnored(marker.timestampMs, visibleIgnoredIntervals)
-        }
-        .sortedBy { it.timestampMs }
-    val reviewAttentionCount = pendingReview.size + pendingCleanupReview.size + reviewableServeReviews.size
-    val reviewAttentionBreakdown = buildList {
-        if (pendingReview.isNotEmpty()) add("${pendingReview.size} ${if (pendingReview.size == 1) "clip" else "clips"}")
-        if (pendingCleanupReview.isNotEmpty()) add("${pendingCleanupReview.size} cleanup")
-        if (reviewableServeReviews.isNotEmpty()) add(
-            "${reviewableServeReviews.size} ${if (reviewableServeReviews.size == 1) "serve" else "serves"}",
-        )
-    }.joinToString(" · ")
-    val joinedGaps = finalIntervals.flatMap { it.joinedGaps }
-    val totalFinalMs = EditorMath.totalFinalMs(finalIntervals)
     val exportPending = exportState.status == "queued" || exportState.status == "running"
-    val leftOutRallyCount = editableRallies.count { rally -> rally.cutIds.none { it in effectiveIds } }
     val detailWindow = selectedSuggestion?.let { suggestion ->
         val span = max(24_000L, suggestion.endMs() - suggestion.startMs() + 10_000L)
         val center = (suggestion.startMs() + suggestion.endMs()) / 2
@@ -3027,8 +3291,16 @@ private fun EditorScreen(
     )
 
     fun updateDraft(mutate: (EditorDraft) -> EditorDraft) {
-        draft = EditorMath.reconcileTouchedCuts(mutate(draft), seed)
-            .copy(updatedAtMs = System.currentTimeMillis())
+        val changed = mutate(draft)
+        val reviewableIds = changed.cuts.filter { it.origin == CutOrigin.INFERRED }.mapTo(hashSetOf()) { it.id }
+        persistence.update(EditorMath.reconcileTouchedCuts(changed.copy(reviewedCutIds = changed.reviewedCutIds.intersect(reviewableIds)), seed)
+            .copy(updatedAtMs = System.currentTimeMillis()))
+    }
+
+    LaunchedEffect(rallyLayout) {
+        player.pause()
+        previewEndMs = null
+        if (rallyLayout && draft.finalPreviewEnabled) updateDraft { it.copy(finalPreviewEnabled = false) }
     }
 
     LaunchedEffect(
@@ -3045,12 +3317,6 @@ private fun EditorScreen(
         if (seeded != draft.scoreTracking) updateDraft { it.copy(scoreTracking = seeded) }
     }
 
-    fun updateCut(id: String, mutate: (EditableCut) -> EditableCut) {
-        updateDraft { current ->
-            current.copy(cuts = current.cuts.map { if (it.id == id) mutate(it) else it })
-        }
-    }
-
     fun updateRallyCuts(ids: Set<String>, mutate: (EditableCut) -> EditableCut) {
         updateDraft { current ->
             current.copy(cuts = current.cuts.map { if (it.id in ids) mutate(it) else it })
@@ -3060,7 +3326,13 @@ private fun EditorScreen(
     fun seekTo(positionMs: Long) {
         val target = positionMs.coerceIn(seed.gameStartMs, seed.gameEndMs)
         playbackPositionMs = target
-        player.seekTo(target)
+        if (player.currentPosition != target) player.seekTo(target)
+    }
+
+    fun selectRally(id: String, positionMs: Long? = null) {
+        selectedSuggestionId = null
+        selectedId = id
+        positionMs?.let(::seekTo)
     }
 
     fun togglePlayback() {
@@ -3094,29 +3366,63 @@ private fun EditorScreen(
         seekTo(reviewTime)
     }
 
-    fun setKeepBoundary(side: String, valueMs: Long) {
-        val rally = selectedRally ?: return
-        val cut = if (side == "start") rally.cuts.minBy { it.keepStartMs }
-            else rally.cuts.maxBy { it.keepEndMs }
-        updateCut(cut.id) { current ->
-            if (current.origin == CutOrigin.MANUAL) {
-                if (side == "start") {
-                    val start = valueMs.coerceIn(seed.gameStartMs, current.keepEndMs - MIN_MARK_MS)
-                    current.copy(coreStartMs = start, keepStartMs = start)
-                } else {
-                    val end = valueMs.coerceIn(current.keepStartMs + MIN_MARK_MS, seed.gameEndMs)
-                    current.copy(coreEndMs = end, keepEndMs = end)
-                }
-            } else if (side == "start") {
-                current.copy(keepStartMs = valueMs.coerceIn(seed.gameStartMs, current.coreStartMs))
+    fun setScoreTrackingEnabled(enabled: Boolean) {
+        updateDraft { it.copy(scoreTracking = it.scoreTracking.copy(enabled = enabled)) }
+        val missingOutput = project.servingSide == null ||
+            (project.sideSwitchEnabled && project.sideSwitch == null)
+        if (enabled && missingOutput &&
+            project.servingSideStatus != ServingSideAnalysisStatus.QUEUED &&
+            project.servingSideStatus != ServingSideAnalysisStatus.ANALYZING
+        ) {
+            if (sourceAvailable == false) {
+                message = "Re-link the source video to prepare score tracking"
             } else {
-                current.copy(keepEndMs = valueMs.coerceIn(current.coreEndMs, seed.gameEndMs))
+                message = "Preparing score markers"
+                scope.launch {
+                    val queued = withContext(Dispatchers.IO) {
+                        NativeProjectStore.updateServingSideStatus(
+                            context,
+                            project.id,
+                            ServingSideAnalysisStatus.QUEUED,
+                        )
+                    }
+                    queued?.let(onProjectUpdated)
+                    ProjectAnalysisService.enqueueServingSide(context, project.id)
+                }
             }
         }
     }
 
-    fun setCoreBoundary(side: String, valueMs: Long) {
+    fun selectScoreMarker(markerId: String, timestampMs: Long) {
+        selectedScoreMarkerId = markerId
+        seekTo(timestampMs)
+    }
+
+    fun seekOverview(timeMs: Long, cutId: String?, suggestionId: String?) {
+        if (suggestionId != null) {
+            activeSuggestions.firstOrNull { it.fragmentId() == suggestionId }?.let(::selectSuggestion)
+        } else {
+            cutId?.let {
+                selectedSuggestionId = null
+                selectedId = editableRallies.firstOrNull { rally -> it in rally.cutIds }?.id ?: it
+            }
+            seekTo(timeMs)
+        }
+    }
+
+    fun setKeepBoundary(side: String, valueMs: Long) {
         val rally = selectedRally ?: return
+        val cut = if (side == "start") rally.cuts.minBy { it.keepStartMs }
+            else rally.cuts.maxBy { it.keepEndMs }
+        updateDraft { current ->
+            EditorMath.setKeepBoundary(current, cut.id, valueMs, side == "start",
+                seed.gameStartMs, seed.gameEndMs)
+        }
+    }
+
+    fun setCoreBoundary(side: String, valueMs: Long): EditableRallyGroup? {
+        val rally = selectedRally ?: return null
+        val anchorId = selectedId?.takeIf { it in rally.cutIds } ?: rally.id
         val cut = if (side == "start") rally.cuts.minBy { it.coreStartMs }
             else rally.cuts.maxBy { it.coreEndMs }
         updateDraft { current ->
@@ -3126,6 +3432,7 @@ private fun EditorScreen(
                 EditorMath.setCoreEnd(current, cut.id, valueMs, seed.gameEndMs)
             }
         }
+        return rallyGroupsForDraft(draft, seed.suppression).firstOrNull { anchorId in it.cutIds }
     }
 
     fun splitSelectedAtPlayhead() {
@@ -3140,6 +3447,7 @@ private fun EditorScreen(
                 playbackPositionMs,
                 seed.gameStartMs,
                 seed.gameEndMs,
+                groupCutIds = selectedRally?.cutIds.orEmpty(),
             )?.also { split = it }?.draft?.copy(
                 reviewedCutIds = current.reviewedCutIds - cut.id,
             ) ?: current
@@ -3149,7 +3457,7 @@ private fun EditorScreen(
             message = "Move the playhead inside the rally before splitting"
         } else {
             selectedSuggestionId = null
-            selectedId = created.id
+            selectRally(created.id)
             message = "Split ${cut.id} at ${preciseTime(playbackPositionMs)}; both parts can now be trimmed independently"
         }
     }
@@ -3205,83 +3513,106 @@ private fun EditorScreen(
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("video/mp4"),
     ) { uri ->
-        val requestedIntervals = pendingExportIntervals
-        pendingExportIntervals = null
-        if (uri != null && !requestedIntervals.isNullOrEmpty()) {
+        exportRequests.consume(EditorExportKind.VIDEO, project.id, uri, exportRequestStore) { request, destination ->
+            val video = request as PendingEditorExport.Video
             runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
+                exportContext.contentResolver.takePersistableUriPermission(
+                    destination,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
                 )
             }
-            if (Build.VERSION.SDK_INT >= 33 &&
-                context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-            ) notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
-            val jobId = UUID.randomUUID().toString()
-            val exportIntent = Intent(context, ExportService::class.java).apply {
-                putExtra(ExportService.EXTRA_JOB_ID, jobId)
-                putExtra(ExportService.EXTRA_PROJECT_ID, project.id)
-                putExtra(ExportService.EXTRA_SOURCE_URI, seed.sourceUri)
-                putExtra(ExportService.EXTRA_SOURCE_NAME, seed.displayName)
-                putExtra(ExportService.EXTRA_SOURCE_DURATION_MS, seed.durationMs)
-                putExtra(ExportService.EXTRA_DESTINATION_URI, uri.toString())
-                putExtra(ExportService.EXTRA_INTERVAL_STARTS, requestedIntervals.map { it.startMs }.toLongArray())
-                putExtra(ExportService.EXTRA_INTERVAL_ENDS, requestedIntervals.map { it.endMs }.toLongArray())
-                putExtra(
-                    ExportService.EXTRA_SCORE_SNAPSHOT,
-                    ScoreExportSnapshotJson.encode(ScoreExportSnapshot(
-                        render = draft.renderScoreOverlay && draft.scoreTracking.enabled,
-                        renderPointTimeline = draft.renderScoreTimeline,
-                        fadeScoreOverlay = draft.fadeScoreOverlay,
-                        scoreTracking = draft.scoreTracking,
-                        ignoredIntervals = draft.ignoredIntervals,
-                        excludedRallyIds = excludedScoreRallyIds,
-                        rallyRanges = scoreRallyRanges,
-                        mergedRanges = requestedIntervals.map {
-                            ScoreMergedRange(it.startMs, it.endMs)
-                        },
-                    )),
-                )
+            val exportIntent = Intent(exportContext, ExportService::class.java).apply {
+                putExtra(ExportService.EXTRA_JOB_ID, video.jobId)
+                putExtra(ExportService.EXTRA_PROJECT_ID, video.projectId)
+                putExtra(ExportService.EXTRA_SOURCE_URI, video.sourceUri)
+                putExtra(ExportService.EXTRA_SOURCE_NAME, video.sourceName)
+                putExtra(ExportService.EXTRA_SOURCE_DURATION_MS, video.durationMs)
+                putExtra(ExportService.EXTRA_DESTINATION_URI, destination.toString())
+                putExtra(ExportService.EXTRA_INTERVAL_STARTS, video.startsMs.toLongArray())
+                putExtra(ExportService.EXTRA_INTERVAL_ENDS, video.endsMs.toLongArray())
+                putExtra(ExportService.EXTRA_SCORE_SNAPSHOT, video.scoreSnapshot)
             }
-            context.startForegroundService(exportIntent)
-            exportState = ExportUiState(jobId, "queued", 0, "Added to export queue")
+            exportContext.startForegroundService(exportIntent)
         }
     }
     val youtubeChaptersLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain"),
     ) { uri ->
-        val text = pendingYouTubeChaptersText
-        pendingYouTubeChaptersText = null
-        if (uri != null && text != null) runCatching {
-            context.contentResolver.openOutputStream(uri, "w")!!.bufferedWriter().use {
-                it.write(text)
-                it.newLine()
+        exportRequests.consume(EditorExportKind.CHAPTERS, project.id, uri, exportRequestStore) { request, destination ->
+            exportContext.contentResolver.openOutputStream(destination, "w")!!.bufferedWriter().use {
+                it.write((request as PendingEditorExport.Text).text)
             }
-        }.onSuccess {
-            youtubeChaptersStatus = "Saved the YouTube chapters text file."
-        }.onFailure {
-            youtubeChaptersStatus = it.message ?: "Could not save the chapters."
         }
     }
     val feedbackSaveLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json"),
     ) { uri ->
-        if (uri != null) scope.launch {
-            feedbackExporting = true
-            val result = runCatching {
-                withContext(Dispatchers.IO) {
-                    val bundle = createModelFeedback(context, project, draft, finalIntervals)
-                    context.contentResolver.openOutputStream(uri, "w")!!.bufferedWriter().use {
-                        it.write(bundle)
-                    }
+        exportRequests.consume(EditorExportKind.PROJECT, project.id, uri, exportRequestStore) { request, destination ->
+            exportContext.contentResolver.openOutputStream(destination, "w")!!.bufferedWriter().use {
+                it.write((request as PendingEditorExport.Text).text)
+            }
+        }
+    }
+
+    fun requestVideoExport() {
+        val intervals = finalIntervals.toList()
+        if (intervals.isEmpty()) return
+        val snapshot = ScoreExportSnapshot(
+            render = draft.renderScoreOverlay && draft.scoreTracking.enabled,
+            renderPointTimeline = draft.renderScoreTimeline,
+            fadeScoreOverlay = draft.fadeScoreOverlay,
+            scoreTracking = draft.scoreTracking,
+            ignoredIntervals = draft.ignoredIntervals,
+            excludedRallyIds = excludedScoreRallyIds,
+            rallyRanges = scoreRallyRanges,
+            mergedRanges = intervals.map { ScoreMergedRange(it.startMs, it.endMs) },
+        )
+        exportRequests.prepare(EditorExportKind.VIDEO, project.id, exportRequestStore) {
+            PendingEditorExport.Video(UUID.randomUUID().toString(), project.id, exportFilename(seed.displayName),
+                seed.sourceUri, seed.displayName, seed.durationMs, intervals.map { it.startMs }, intervals.map { it.endMs },
+                ScoreExportSnapshotJson.encode(snapshot))
+        }
+    }
+
+    fun requestProjectBackup() {
+        feedbackSaveError = null
+        val requestedDraft = draft
+        val intervals = finalIntervals.toList()
+        exportRequests.prepare(EditorExportKind.PROJECT, project.id, exportRequestStore) {
+            PendingEditorExport.Text(EditorExportKind.PROJECT, project.id, ModelFeedbackExporter.filename(seed.displayName),
+                createModelFeedback(exportContext, project, requestedDraft, intervals))
+        }
+    }
+
+    LaunchedEffect(exportRequests.ready.value?.id) {
+        exportRequests.ready.value?.let { request ->
+            try {
+                when (request.kind) {
+                    EditorExportKind.VIDEO -> exportLauncher.launch(request.filename)
+                    EditorExportKind.CHAPTERS -> youtubeChaptersLauncher.launch(request.filename)
+                    EditorExportKind.PROJECT -> feedbackSaveLauncher.launch(request.filename)
                 }
+                exportRequests.launched(request)
+            } catch (failure: Exception) { exportRequests.launchFailed(request, exportRequestStore, failure) }
+        }
+    }
+
+    LaunchedEffect(exportRequests.outcome.value?.sequence) {
+        exportRequests.outcome.value?.let { result ->
+            if (result.projectId == project.id) when (result.kind) {
+                EditorExportKind.CHAPTERS -> youtubeChaptersStatus = result.message
+                EditorExportKind.PROJECT -> {
+                    message = result.message
+                    if (result.failed) feedbackSaveError = result.message
+                }
+                EditorExportKind.VIDEO -> if (result.jobId != null) {
+                    exportState = ExportService.statusForProject(project.id)?.toUiState()
+                        ?: ExportUiState(result.jobId, "queued", 0, result.message)
+                    if (context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    ) notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else message = result.message
             }
-            feedbackExporting = false
-            result.onSuccess {
-                message = "Saved the detailed project file"
-            }.onFailure {
-                message = it.message ?: "Could not save the detailed project file"
-            }
+            exportRequests.acknowledge(result)
         }
     }
 
@@ -3301,7 +3632,10 @@ private fun EditorScreen(
 
     DisposableEffect(activity, player) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) player.pause()
+            if (event == Lifecycle.Event.ON_STOP) {
+                player.pause()
+                player.setScrubbingModeEnabled(false)
+            }
         }
         activity.lifecycle.addObserver(observer)
         onDispose { activity.lifecycle.removeObserver(observer) }
@@ -3359,16 +3693,15 @@ private fun EditorScreen(
         )
     }
 
-    LaunchedEffect(draft) {
-        delay(200)
-        withContext(Dispatchers.IO) { store.save(draft) }
+    LaunchedEffect(persistence.failure.value) {
+        if (persistence.failure.value is UnreadableEditorDraftException) onDraftUnreadable()
     }
 
     LaunchedEffect(draft.playbackRate) {
-        player.playbackParameters = PlaybackParameters(draft.playbackRate)
+        player.playbackParameters = PlaybackParameters(draft.playbackRate.toFloat())
     }
 
-    LaunchedEffect(player, draft.finalPreviewEnabled, finalIntervals, editableRallies, previewEndMs) {
+    LaunchedEffect(player, draft.finalPreviewEnabled, finalIntervals, editableRallies, previewEndMs, rallyLayout) {
         while (true) {
             delay(33)
             val position = player.currentPosition.coerceAtLeast(0)
@@ -3385,8 +3718,8 @@ private fun EditorScreen(
                 continue
             }
             playbackPositionMs = position
-            editableRallies.filter { it.keepStartMs <= position }.maxByOrNull { it.keepStartMs }?.let { reached ->
-                if (reached.id != selectedId) selectedId = reached.id
+            if (!rallyLayout) EditorMath.rallySelectionAtPlayhead(editableRallies, selectedId, position, player.isPlaying)?.let { reached ->
+                if (reached != selectedId) selectRally(reached)
             }
             previewEndMs?.let { end ->
                 if (player.isPlaying && position >= end) {
@@ -3415,15 +3748,18 @@ private fun EditorScreen(
         onDispose { }
     }
 
+    feedbackSaveError?.let { error ->
+        ProjectSaveErrorDialog(error, onDismiss = { feedbackSaveError = null })
+    }
+
     if (confirmReset) {
         AlertDialog(
             onDismissRequest = { confirmReset = false },
             title = { Text("Reset this edit?") },
-            text = { Text("All clip boundaries, included or excluded choices, score markers, added clips, and omitted sections will be discarded.") },
+            text = { Text("All clip boundaries, splits, included or excluded choices, score markers, added clips, and omitted sections will be discarded.") },
             confirmButton = {
                 TextButton(onClick = {
-                    store.clear()
-                    draft = EditorMath.newDraft(seed)
+                    persistence.update(PortableReviewPreferences.reset(seed, draft))
                     selectedId = draft.cuts.firstOrNull()?.id.orEmpty()
                     selectedSuggestionId = null
                     confirmReset = false
@@ -3436,6 +3772,16 @@ private fun EditorScreen(
 
     if (showEditorSettings) {
         EditorSettingsDialog(
+            tracking = draft.scoreTracking,
+            onTeamNamesChange = { first, second ->
+                updateDraft { it.copy(scoreTracking = it.scoreTracking.copy(team1Name = first, team2Name = second)) }
+            },
+            savingProject = feedbackExporting,
+            onSaveProject = {
+                showEditorSettings = false
+                requestProjectBackup()
+            },
+            onResetProject = { showEditorSettings = false; confirmReset = true },
             cleanupSupported = !RallyModels.isNeural(seed.rallyModelId),
             cleanupAvailable = seed.suppression != null,
             cleanupPreparing = suppressionPreparing,
@@ -3484,41 +3830,14 @@ private fun EditorScreen(
             onJoinGap = { joinGap -> updateDraft { it.copy(joinGapMs = joinGap.coerceIn(0, MAX_JOIN_GAP_MS)) } },
             onReviewThreshold = { threshold -> updateDraft { it.copy(confidenceReviewThreshold = threshold) } },
             onDisplayAnalysisMeasurements = onDisplayAnalysisMeasurements,
+            onRestartTour = {
+                showEditorSettings = false
+                showRallyExport = false
+                desktopTab = DesktopEditorTab.REVIEW
+                rallyLayout = true
+                onRestartTour()
+            },
             onDismiss = { showEditorSettings = false },
-        )
-    }
-
-    if (showProjectOptions) {
-        AlertDialog(
-            onDismissRequest = { showProjectOptions = false },
-            title = { Text("Project options") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        "Save the edit and score markers as a small project file, or return this review to its original suggestions.",
-                        color = Muted,
-                        fontSize = 12.sp,
-                    )
-                    OutlinedButton(
-                        enabled = !feedbackExporting,
-                        onClick = {
-                            showProjectOptions = false
-                            feedbackSaveLauncher.launch(ModelFeedbackExporter.filename(seed.displayName))
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text(if (feedbackExporting) "Saving project…" else "Save project") }
-                    OutlinedButton(
-                        onClick = {
-                            showProjectOptions = false
-                            confirmReset = true
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text("Start this review over", color = Danger) }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showProjectOptions = false }) { Text("Close") }
-            },
         )
     }
 
@@ -3533,24 +3852,415 @@ private fun EditorScreen(
         onReviewClips = ::reviewNextClip,
         onReviewServes = ::reviewNextServe,
         desktopTab = desktopTab,
-        onDesktopTab = { desktopTab = it },
+        onDesktopTab = {
+            desktopTab = it
+            showRallyExport = it == DesktopEditorTab.EXPORT
+            if (showRallyExport) { player.pause(); player.setScrubbingModeEnabled(false) }
+        },
     )
 
+    androidx.activity.compose.BackHandler(showRallyExport) {
+        showRallyExport = false
+        desktopTab = DesktopEditorTab.REVIEW
+    }
+    val exportScoreOptions: @Composable () -> Unit = {
+        if (draft.scoreTracking.enabled) {
+            Row(
+                modifier = Modifier.guidedTourTarget(
+                    "editor-score-overlay",
+                    guidedTourTargets,
+                ),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Add scores to the final video", fontWeight = FontWeight.SemiBold)
+                    Text("Preview the scoreboard and include it when you save", fontSize = 12.sp, color = Muted)
+                }
+                Switch(
+                    modifier = Modifier.testTag("export-render-scores"),
+                    checked = draft.renderScoreOverlay,
+                    onCheckedChange = { enabled ->
+                        updateDraft {
+                            it.copy(
+                                renderScoreOverlay = enabled,
+                            )
+                        }
+                    },
+                )
+            }
+            if (draft.renderScoreOverlay) {
+                ScoreVisibilityOptions(
+                    fade = draft.fadeScoreOverlay,
+                    onChange = { fade ->
+                        exportPreferences.edit().putBoolean("fadeScoreOverlay", fade).apply()
+                        updateDraft { it.copy(fadeScoreOverlay = fade) }
+                    },
+                    modifier = Modifier.padding(start = 18.dp),
+                )
+                Row(
+                    modifier = Modifier.padding(start = 18.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Show the point history", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "Show the two team rails beside the score when a new point starts",
+                            fontSize = 12.sp,
+                            color = Muted,
+                        )
+                    }
+                    Switch(
+                        modifier = Modifier.testTag("export-render-point-history"),
+                        checked = draft.renderScoreTimeline,
+                        onCheckedChange = { enabled ->
+                            updateDraft {
+                                it.copy(renderScoreTimeline = enabled)
+                            }
+                        },
+                    )
+                }
+            }
+        }
+    }
+    val compactExport: @Composable () -> Unit = {
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)
+            .testTag("editor-export-workspace"), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Text("Save highlights", fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("${effectiveRallies.size} rallies · ${compactTime(totalFinalMs)}", color = Ink)
+                    if (reviewAttentionCount > 0) Text("$reviewAttentionCount decisions still need review", color = Ink, fontSize = 12.sp)
+                    exportScoreOptions()
+                    if (exportPending) LinearProgressIndicator(progress = { exportState.progress / 100f }, modifier = Modifier.fillMaxWidth())
+                    if (exportState.detail.isNotBlank()) Text(exportState.detail, color = if (exportState.status == "failed") Danger else Green, fontSize = 12.sp)
+                    Button(enabled = finalIntervals.isNotEmpty() && !exportPending && sourceAvailable != false,
+                        onClick = { requestVideoExport() },
+                        modifier = Modifier.fillMaxWidth()) { Text(if (exportPending) "Creating MP4…" else "Save MP4") }
+                    OutlinedButton(enabled = finalIntervals.isNotEmpty(), onClick = {
+                        youtubeChaptersStatus = null; showYouTubeChapters = true
+                    }, modifier = Modifier.fillMaxWidth()) { Text("YouTube chapters") }
+                    OutlinedButton(enabled = !feedbackExporting, onClick = {
+                        requestProjectBackup()
+                    }, modifier = Modifier.fillMaxWidth()) { Text(if (feedbackExporting) "Saving project…" else "Save project") }
+                    if (exportPending) TextButton(
+                        onClick = {
+                            context.startService(Intent(context, ExportService::class.java)
+                                .setAction(ExportService.ACTION_CANCEL)
+                                .putExtra(ExportService.EXTRA_JOB_ID, exportState.jobId))
+                        }, modifier = Modifier.fillMaxWidth().testTag("cancel-export"),
+                    ) { Text(if (exportState.status == "queued") "Remove from queue" else "Cancel export", color = Danger) }
+                }
+        }
+    }
+
     Box(Modifier.fillMaxSize()) {
-        Scaffold(containerColor = Paper) { scaffoldPadding ->
+        Scaffold(containerColor = if (rallyLayout) CourtsideGround else Paper, bottomBar = {
+            draftSaveError?.let { error ->
+                Surface(
+                    modifier = Modifier.fillMaxWidth().padding(12.dp).testTag("draft-save-error")
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+                    color = Paper,
+                    border = BorderStroke(1.dp, Danger),
+                    shape = RoundedCornerShape(12.dp),
+                    shadowElevation = 6.dp,
+                ) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Edits are not saved", fontWeight = FontWeight.Bold, color = Danger)
+                        Text(error, fontSize = 13.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            OutlinedButton(
+                                onClick = { persistence.retry() },
+                                modifier = Modifier.testTag("draft-save-retry"),
+                            ) { Text("Retry save") }
+                            TextButton(
+                                enabled = !feedbackExporting,
+                                onClick = {
+                                    requestProjectBackup()
+                                },
+                                modifier = Modifier.testTag("draft-save-backup"),
+                            ) { Text("Export backup") }
+                        }
+                    }
+                }
+            }
+        }, topBar = {
+            val tabs: @Composable () -> Unit = {
+                EditorVersionPill(rallyLayout, showRallyExport || (!rallyLayout && desktopTab == DesktopEditorTab.EXPORT), onChange = { enabled ->
+                    showRallyExport = false
+                    desktopTab = DesktopEditorTab.REVIEW
+                    if (!enabled) {
+                        // The pill always opens the existing Editor, never the add-rally flow.
+                        rallyWorkspace.addingMissing = false
+                        player.setScrubbingModeEnabled(false)
+                    }
+                    rallyLayout = enabled
+                }, onExport = {
+                    player.pause(); player.setScrubbingModeEnabled(false)
+                    desktopTab = DesktopEditorTab.EXPORT
+                    showRallyExport = true
+                }, exportModifier = Modifier.guidedTourTarget("workspace-tour-export", guidedTourTargets))
+            }
+            val settings: @Composable () -> Unit = {
+                IconButton(onClick = { showEditorSettings = true },
+                    modifier = Modifier.size(44.dp).testTag("editor-settings-button")
+                        .guidedTourTarget("workspace-tour-settings", guidedTourTargets)
+                        .semantics { contentDescription = "Editor settings" }) {
+                    Text("⚙", fontSize = 23.sp, color = Ink)
+                }
+            }
+            val projectControls: @Composable () -> Unit = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.testTag("editor-brand")) { VolleySpliceBrand(compact = true) }
+                    Spacer(Modifier.width(6.dp))
+                    Box(Modifier.weight(1f, fill = false)) {
+                        projectSelector {
+                            player.pause()
+                            player.setScrubbingModeEnabled(false)
+                        }
+                    }
+                }
+            }
+            BoxWithConstraints(Modifier.fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.safeDrawing.union(WindowInsets.waterfall)
+                    .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top))
+                .padding(horizontal = 12.dp, vertical = 4.dp)) {
+                if (maxWidth >= 720.dp) {
+                    val sideWidth = ((maxWidth - 200.dp) / 2).coerceAtLeast(0.dp)
+                    Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("editor-top-bar")) {
+                        Box(Modifier.align(Alignment.CenterStart).widthIn(max = sideWidth)) { projectControls() }
+                        Box(Modifier.align(Alignment.Center)) { tabs() }
+                        Row(Modifier.align(Alignment.CenterEnd).width(sideWidth),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.End) {
+                            if (!rallyLayout || showRallyExport) {
+                                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                                Row(Modifier.horizontalScroll(rememberScrollState(), reverseScrolling = true).testTag("header-review-summary"),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    fun review(action: () -> Unit) {
+                                        showRallyExport = false
+                                        rallyLayout = false
+                                        desktopTab = DesktopEditorTab.REVIEW
+                                        action()
+                                    }
+                                    EditorHeaderValue(editorSummary.kept.toString(), "clips\nincluded", Modifier.testTag("header-included"))
+                                    EditorHeaderValue(compactTime(editorSummary.outputDurationMs), "total\ntime", Modifier.testTag("header-total-time"))
+                                    EditorHeaderReview("Review cleanup", editorSummary.cleanupReviewCount,
+                                        { review(editorSummary.onReviewCleanup) }, Modifier.testTag("header-review-cleanup"))
+                                    EditorHeaderReview("Review clips", editorSummary.clipReviewCount,
+                                        { review(editorSummary.onReviewClips) }, Modifier.testTag("header-review-clips"))
+                                    EditorHeaderReview("Review serves", editorSummary.serveReviewCount,
+                                        { review(editorSummary.onReviewServes) }, Modifier.testTag("header-review-serves"))
+                                }
+                                }
+                            } else Spacer(Modifier.weight(1f))
+                            settings()
+                        }
+                    }
+                } else if (maxWidth < 400.dp) {
+                    Column(Modifier.fillMaxWidth().testTag("editor-top-bar")) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.weight(1f).padding(end = 8.dp)) { projectControls() }
+                            settings()
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) { tabs() }
+                    }
+                } else {
+                    Row(Modifier.fillMaxWidth().testTag("editor-top-bar"), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.weight(1f).padding(end = 8.dp)) { projectControls() }
+                        tabs()
+                        settings()
+                    }
+                }
+            }
+        }) { scaffoldPadding ->
             BoxWithConstraints(
                 modifier = Modifier.fillMaxSize().padding(scaffoldPadding),
             ) {
-                if (editorLayoutMode(maxWidth.value.roundToInt(), maxHeight.value.roundToInt()) ==
-                    EditorLayoutMode.DESKTOP
-                ) {
-                    if (desktopTab == DesktopEditorTab.EXPORT) {
-                        LargeScreenExportLayout(
-                            header = {
-                                Box(Modifier.guidedTourTarget("editor-header", guidedTourTargets)) {
-                                    sourceControls(editorSummary) { showEditorSettings = true }
+                // Header relocation must not change the responsive window classification.
+                val desktopLayout = editorLayoutMode(maxWidth.value.roundToInt(),
+                    (maxHeight + scaffoldPadding.calculateTopPadding()).value.roundToInt()) == EditorLayoutMode.DESKTOP
+                if (showRallyExport && !desktopLayout) {
+                    compactExport()
+                } else if (rallyLayout && !showRallyExport) {
+                    MaterialTheme(colorScheme = MaterialTheme.colorScheme.copy(
+                        secondaryContainer = PaleGreen,
+                        onSecondaryContainer = Ink,
+                        outline = Rail,
+                        outlineVariant = Rail,
+                        surfaceContainerHighest = TimelineTrackColor,
+                    )) {
+                    RallyReviewWorkspace(
+                        state = rallyWorkspace,
+                        seed = seed,
+                        rallies = editableRallies,
+                        queue = rallyQueue,
+                        selectedId = selectedRally?.id,
+                        effectiveIds = effectiveIds,
+                        scoreOverlay = preparedScoreOverlay,
+                        tracking = draft.scoreTracking,
+                        ignored = visibleIgnoredIntervals,
+                        positionMs = playbackPositionMs,
+                        playing = isPlaying,
+                        playbackRate = draft.playbackRate,
+                        sourceAvailable = sourceAvailable != false,
+                        sourceStatus = relinkMessage,
+                        onRelink = ::saveAndRelink,
+                        onSelect = { item ->
+                            // Preserve playback intent, including while a previous seek buffers.
+                            previewEndMs = item.endMs.takeIf { player.playWhenReady }
+                            player.setScrubbingModeEnabled(false)
+                            selectedSuggestionId = null
+                            item.rallyId?.let { selectedId = it }
+                            seekTo(EditorMath.firstReviewableTime(item.startMs, item.endMs, visibleIgnoredIntervals) ?: item.startMs)
+                        },
+                        onSelectRally = { rally ->
+                            previewEndMs = rally.keepEndMs.takeIf { player.playWhenReady }
+                            player.setScrubbingModeEnabled(false)
+                            selectedSuggestionId = null
+                            selectedId = rally.id
+                            seekTo(rally.keepStartMs)
+                        },
+                        onSeek = { time ->
+                            player.pause(); previewEndMs = null
+                            if (rallyWorkspace.browsing && !rallyWorkspace.addingMissing) {
+                                rallyAtTime(editableRallies, time)?.let { selectedId = it.id }
+                            }
+                            seekTo(time)
+                        },
+                        onScrubbingChange = { scrubbing ->
+                            player.pause(); previewEndMs = null
+                            player.setScrubbingModeEnabled(scrubbing)
+                            if (!scrubbing) {
+                                // Finish on the exact requested frame after fast intermediate seeks.
+                                player.seekTo(playbackPositionMs)
+                            }
+                        },
+                        onPlay = { start, end ->
+                            player.setScrubbingModeEnabled(false)
+                            if (player.isPlaying) player.pause() else {
+                                if (playbackPositionMs < start || playbackPositionMs >= end) seekTo(start)
+                                previewEndMs = end
+                                player.play()
+                            }
+                        },
+                        onPlaybackRateChange = { rate -> updateDraft { it.copy(playbackRate = rate) } },
+                        onDecision = { item, included ->
+                            val rally = editableRallies.firstOrNull { item.rallyId in it.cutIds }
+                            updateDraft { current ->
+                                val cleanupIds = item.cleanupIds + activeSuggestions.filter { suggestion ->
+                                    rally?.cuts?.any { it.coreStartMs < suggestion.endMs() && suggestion.startMs() < it.coreEndMs } == true
+                                }.map { it.logicalId() }
+                                current.copy(
+                                    cuts = current.cuts.map { if (it.id in rally?.cutIds.orEmpty()) it.copy(included = included) else it },
+                                    reviewedCutIds = current.reviewedCutIds + rally?.cutIds.orEmpty(),
+                                    suppressionDecisionOverrides = current.suppressionDecisionOverrides + cleanupIds.associateWith {
+                                        if (included) SuppressionDecision.KEEP else SuppressionDecision.SUPPRESS
+                                    },
+                                )
+                            }
+                        },
+                        onServe = { marker, side ->
+                            updateDraft { current -> current.copy(scoreTracking =
+                                if (side == null) ScoreReducer.removeServe(current.scoreTracking, marker.id)
+                                else current.scoreTracking.copy(serveMarkers = current.scoreTracking.serveMarkers.map {
+                                    if (it.id == marker.id) it.copy(side = side) else it
+                                })) }
+                        },
+                        onNewServe = { rally, side ->
+                            updateDraft { current ->
+                                val existing = rallyServeMarkers(rally, current.scoreTracking.serveMarkers)
+                                current.copy(scoreTracking = current.scoreTracking.copy(
+                                    serveMarkers = if (existing.isEmpty()) current.scoreTracking.serveMarkers +
+                                        ServeMarker("serve-" + java.util.UUID.randomUUID(), rally.coreStartMs,
+                                            side, ServeMarkerOrigin.MANUAL, rallyId = rally.id)
+                                    else current.scoreTracking.serveMarkers.map { marker ->
+                                        if (marker.id == existing.first().id) marker.copy(side = side) else marker
+                                    },
+                                ))
+                            }
+                        },
+                        onReplay = { id, replay ->
+                            updateDraft { current ->
+                                current.copy(scoreTracking = current.scoreTracking.copy(
+                                    serveMarkers = current.scoreTracking.serveMarkers.map { marker ->
+                                        if (marker.id == id) marker.copy(ignorePreviousPoint = replay) else marker
+                                    },
+                                ))
+                            }
+                        },
+                        onAddSideSwitch = { time, rallyId ->
+                            updateDraft { current ->
+                                if (current.scoreTracking.sideSwitchMarkers.any { marker ->
+                                    marker.timestampMs == time || (marker.origin == ServeMarkerOrigin.MANUAL && rallyId in marker.rallyIds)
+                                }) current else current.copy(scoreTracking = ScoreReducer.addSideSwitch(current.scoreTracking, time, rallyId))
+                            }
+                        },
+                        onRemoveSideSwitch = { id ->
+                            updateDraft { current -> current.copy(scoreTracking = ScoreReducer.removeSideSwitch(current.scoreTracking, id)) }
+                        },
+                        onSplit = {
+                            player.pause(); previewEndMs = null
+                            splitSelectedAtPlayhead()
+                        },
+                        onTrim = { side, time ->
+                            player.pause(); previewEndMs = null
+                            setCoreBoundary(side, time)?.let { updated ->
+                                val position = playbackPositionMs.coerceIn(updated.keepStartMs, updated.keepEndMs)
+                                if (position != playbackPositionMs) seekTo(position)
+                            }
+                        },
+                        onAdd = { start, end ->
+                            val overlaps = draft.cuts.any { it.keepStartMs < end && it.keepEndMs > start } ||
+                                visibleIgnoredIntervals.any { it.startMs < end && it.endMs > start }
+                            if (start < seed.gameStartMs || end > seed.gameEndMs ||
+                                end - start < RALLY_MIN_DURATION_MS || overlaps) {
+                                null
+                            } else {
+                                val cut = EditorMath.newManualCut(draft, start, end,
+                                    seed.gameStartMs, seed.gameEndMs)
+                                player.pause(); previewEndMs = null; selectedSuggestionId = null
+                                updateDraft { current -> current.copy(
+                                    cuts = current.cuts + cut,
+                                    reviewedCutIds = current.reviewedCutIds + cut.id,
+                                    scoreTracking = if (!current.scoreTracking.enabled) current.scoreTracking else
+                                        current.scoreTracking.copy(serveMarkers = current.scoreTracking.serveMarkers +
+                                            ServeMarker("serve-" + java.util.UUID.randomUUID(), start,
+                                                ServingSide.REVIEW, ServeMarkerOrigin.MANUAL, rallyId = cut.id)),
+                                ) }
+                                selectedId = cut.id
+                                seekTo(start)
+                                cut.id
+                            }
+                        },
+                        onExport = { player.pause(); desktopTab = DesktopEditorTab.EXPORT; showRallyExport = true },
+                        guidedTourTargets = guidedTourTargets,
+                        player = {
+                            BoxWithConstraints(Modifier.fillMaxSize()) {
+                                if (!BuildConfig.BLACK_VIDEO_PREVIEW && sourceAvailable != false) {
+                                    ContentFrame(player = player, modifier = Modifier.fillMaxSize(), surfaceType = SURFACE_TYPE_TEXTURE_VIEW)
                                 }
-                            },
+                                if (draft.renderScoreOverlay && draft.scoreTracking.enabled) {
+                                    val (displayWidth, displayHeight) = scoreOverlayDisplaySize(seed.width, seed.height, seed.rotation)
+                                    val aspect = displayWidth.toFloat() / displayHeight.coerceAtLeast(1)
+                                    val videoModifier = if (maxWidth.value / maxHeight.value.coerceAtLeast(.001f) > aspect) {
+                                        Modifier.height(maxHeight).width(maxHeight * aspect)
+                                    } else {
+                                        Modifier.width(maxWidth).height(maxWidth / aspect)
+                                    }
+                                    ScoreOverlayPreview(
+                                        snapshot = ScoreOverlay.snapshot(preparedScoreOverlay, playbackPositionMs),
+                                        timeline = ScoreOverlay.pointTimelineSnapshot(preparedScoreOverlay, playbackPositionMs),
+                                        renderTimeline = draft.renderScoreTimeline,
+                                        fadeScoreOverlay = draft.fadeScoreOverlay,
+                                        modifier = videoModifier.align(Alignment.Center).testTag("rally-score-overlay"),
+                                    )
+                                }
+                            }
+                        },
+                    )
+                    }
+                } else if (desktopLayout) {
+                    if (desktopTab == DesktopEditorTab.EXPORT || showRallyExport) {
+                        LargeScreenExportLayout(
                             mp4Option = {
                                 SectionCard(
                                     "MP4 VIDEO",
@@ -3562,34 +4272,7 @@ private fun EditorScreen(
                                         color = Muted,
                                         fontSize = 12.sp,
                                     )
-                                    if (draft.scoreTracking.enabled) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Column(Modifier.weight(1f)) {
-                                                Text("Add score to video", fontWeight = FontWeight.SemiBold)
-                                                Text("Include the checked scoreboard", color = Muted, fontSize = 10.sp)
-                                            }
-                                            Switch(
-                                                checked = draft.renderScoreOverlay,
-                                                onCheckedChange = { enabled ->
-                                                    updateDraft {
-                                                        it.copy(
-                                                            renderScoreOverlay = enabled,
-                                                            renderScoreTimeline = if (enabled) it.renderScoreTimeline else false,
-                                                        )
-                                                    }
-                                                },
-                                            )
-                                        }
-                                        if (draft.renderScoreOverlay) {
-                                            ScoreVisibilityOptions(
-                                                fade = draft.fadeScoreOverlay,
-                                                onChange = { fade ->
-                                                    exportPreferences.edit().putBoolean("fadeScoreOverlay", fade).apply()
-                                                    updateDraft { it.copy(fadeScoreOverlay = fade) }
-                                                },
-                                            )
-                                        }
-                                    }
+                                    exportScoreOptions()
                                     if (exportState.status == "running") {
                                         LinearProgressIndicator(
                                             progress = { exportState.progress / 100f },
@@ -3604,10 +4287,9 @@ private fun EditorScreen(
                                         )
                                     }
                                     Button(
-                                        enabled = finalIntervals.isNotEmpty() && !exportPending,
+                                        enabled = finalIntervals.isNotEmpty() && !exportPending && !feedbackExporting,
                                         onClick = {
-                                            pendingExportIntervals = finalIntervals
-                                            exportLauncher.launch(exportFilename(seed.displayName))
+                                            requestVideoExport()
                                         },
                                         modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
                                     ) {
@@ -3652,7 +4334,7 @@ private fun EditorScreen(
                                     Button(
                                         enabled = !feedbackExporting,
                                         onClick = {
-                                            feedbackSaveLauncher.launch(ModelFeedbackExporter.filename(seed.displayName))
+                                            requestProjectBackup()
                                         },
                                         modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
                                     ) {
@@ -3667,14 +4349,6 @@ private fun EditorScreen(
                         rightPaneWidthDp = desktopRightPaneWidthDp,
                         onLeftPaneWidthChange = { desktopLeftPaneWidthDp = it },
                         onRightPaneWidthChange = { desktopRightPaneWidthDp = it },
-                        header = {
-                            Box(Modifier.guidedTourTarget("editor-header", guidedTourTargets)) {
-                                sourceControls(
-                                    editorSummary,
-                                    { showEditorSettings = true },
-                                )
-                            }
-                        },
                         leftPane = {
                             ScoreTrackingPanel(
                                 enabled = draft.scoreTracking.enabled,
@@ -3693,32 +4367,7 @@ private fun EditorScreen(
                                 desktop = true,
                                 modifier = Modifier.guidedTourTarget("editor-score-panel", guidedTourTargets),
                                 toggleModifier = Modifier.guidedTourTarget("editor-score-toggle", guidedTourTargets),
-                                onEnabledChange = { enabled ->
-                                    updateDraft { it.copy(scoreTracking = it.scoreTracking.copy(enabled = enabled)) }
-                                    val missingOutput = project.servingSide == null ||
-                                        (project.sideSwitchEnabled && project.sideSwitch == null)
-                                    if (enabled && missingOutput &&
-                                        project.servingSideStatus != ServingSideAnalysisStatus.QUEUED &&
-                                        project.servingSideStatus != ServingSideAnalysisStatus.ANALYZING
-                                    ) {
-                                        if (sourceAvailable == false) {
-                                            message = "Re-link the source video to prepare score tracking"
-                                        } else {
-                                            message = "Preparing score markers"
-                                            scope.launch {
-                                                val queued = withContext(Dispatchers.IO) {
-                                                    NativeProjectStore.updateServingSideStatus(
-                                                        context,
-                                                        project.id,
-                                                        ServingSideAnalysisStatus.QUEUED,
-                                                    )
-                                                }
-                                                queued?.let(onProjectUpdated)
-                                                ProjectAnalysisService.enqueueServingSide(context, project.id)
-                                            }
-                                        }
-                                    }
-                                },
+                                onEnabledChange = ::setScoreTrackingEnabled,
                                 onTracking = { tracking -> updateDraft { it.copy(scoreTracking = tracking) } },
                                 onSelect = { markerId, timestampMs ->
                                     selectedScoreMarkerId = markerId
@@ -3756,9 +4405,9 @@ private fun EditorScreen(
                                     )
                                     if (sourceAvailable == false) {
                                         Button(
-                                            enabled = !relinkingSource,
-                                            onClick = { store.save(draft); onRelink() },
-                                        ) { Text(if (relinkingSource) "Validating…" else "Re-link video") }
+                                            enabled = !relinkingSource && !savingBeforeRelink,
+                                            onClick = { saveAndRelink() },
+                                        ) { Text(if (savingBeforeRelink) "Saving edits…" else if (relinkingSource) "Validating…" else "Re-link video") }
                                     }
                                 }
                             }
@@ -3767,48 +4416,16 @@ private fun EditorScreen(
                                     modifier = Modifier.guidedTourTarget("editor-video", guidedTourTargets),
                                     colors = CardDefaults.cardColors(containerColor = Color.Black),
                                 ) {
-                                    BoxWithConstraints(
-                                        Modifier
-                                            .fillMaxWidth()
-                                            .height(desktopPlayerHeightDp.dp),
-                                    ) {
-                                        if (!BuildConfig.BLACK_VIDEO_PREVIEW) {
-                                            ContentFrame(
-                                                player = player,
-                                                modifier = Modifier.fillMaxSize(),
-                                                surfaceType = SURFACE_TYPE_TEXTURE_VIEW,
-                                            )
-                                        }
-                                        if (draft.renderScoreOverlay && draft.scoreTracking.enabled) {
-                                            val (displayWidth, displayHeight) = scoreOverlayDisplaySize(
-                                                seed.width,
-                                                seed.height,
-                                                seed.rotation,
-                                            )
-                                            val videoAspect = displayWidth.toFloat() / displayHeight.coerceAtLeast(1)
-                                            val containerAspect = maxWidth.value / maxHeight.value.coerceAtLeast(.001f)
-                                            val videoModifier = if (containerAspect > videoAspect) {
-                                                Modifier.height(maxHeight).width(maxHeight * videoAspect)
-                                            } else {
-                                                Modifier.width(maxWidth).height(maxWidth / videoAspect)
-                                            }
-                                            ScoreOverlayPreview(
-                                                snapshot = ScoreOverlay.snapshot(preparedScoreOverlay, playbackPositionMs),
-                                                timeline = ScoreOverlay.pointTimelineSnapshot(preparedScoreOverlay, playbackPositionMs),
-                                                renderTimeline = draft.renderScoreTimeline,
-                                                fadeScoreOverlay = draft.fadeScoreOverlay,
-                                                modifier = videoModifier.align(Alignment.Center),
-                                            )
-                                        }
-                                        Box(
-                                            Modifier
-                                                .fillMaxSize()
-                                                .clickable(onClick = ::togglePlayback)
-                                                .semantics {
-                                                    contentDescription = if (isPlaying) "Pause video" else "Play video"
-                                                },
-                                        )
-                                    }
+                                    EditorVideoPreview(
+                                        seed = seed,
+                                        draft = draft,
+                                        player = player,
+                                        preparedScoreOverlay = preparedScoreOverlay,
+                                        playbackPositionMs = playbackPositionMs,
+                                        isPlaying = isPlaying,
+                                        onTogglePlayback = ::togglePlayback,
+                                        modifier = Modifier.fillMaxWidth().height(desktopPlayerHeightDp.dp),
+                                    )
                                 }
                                 Box(Modifier.fillMaxWidth().height(36.dp)) {
                                     PlayerControls(
@@ -3858,91 +4475,18 @@ private fun EditorScreen(
                                         textAlign = TextAlign.End,
                                     )
                                 }
-                                WholeTimeline(
-                                    windowStartMs = seed.gameStartMs,
-                                    windowEndMs = (seed.gameStartMs + seed.gameEndMs) / 2,
-                                    cuts = sortedCuts,
-                                    joinedGaps = joinedGaps,
-                                    ignored = visibleIgnoredIntervals,
-                                    suggestions = activeSuggestions,
-                                    appliedSuggestionIds = appliedSuggestionIds,
-                                    userRemovedSuggestionIds = userRemovedSuggestionIds,
-                                    userRemovedCleanupCutIds = userRemovedCleanupCutIds,
-                                    selectedSuggestionId = selectedSuggestionId,
+                                EditorOverview(
+                                    seed = seed,
+                                    draft = draft,
+                                    derived = derived,
                                     selectedCutIds = selectedRally?.cutIds.orEmpty(),
-                                    effectiveIds = effectiveIds,
-                                    confidenceThreshold = draft.confidenceReviewThreshold,
-                                    reviewedCutIds = draft.reviewedCutIds,
+                                    selectedSuggestionId = selectedSuggestionId,
                                     playheadMs = playbackPositionMs,
-                                    serveMarkers = if (draft.scoreTracking.enabled) preparedScoreOverlay.tracking.serveMarkers else emptyList(),
-                                    sideSwitchMarkers = if (draft.scoreTracking.enabled) preparedScoreOverlay.tracking.sideSwitchMarkers else emptyList(),
                                     selectedScoreMarkerId = selectedScoreMarkerId,
-                                    onMarkerSelect = { markerId, timestampMs ->
-                                        selectedScoreMarkerId = markerId
-                                        seekTo(timestampMs)
-                                    },
-                                    onSeek = { time, id, suggestionId ->
-                                        if (suggestionId != null) {
-                                            activeSuggestions.firstOrNull { it.fragmentId() == suggestionId }
-                                                ?.let(::selectSuggestion)
-                                        } else {
-                                            id?.let {
-                                                selectedSuggestionId = null
-                                                selectedId = editableRallies.firstOrNull { rally -> it in rally.cutIds }?.id ?: it
-                                            }
-                                            seekTo(time)
-                                        }
-                                    },
+                                    onMarkerSelect = ::selectScoreMarker,
+                                    onSeek = ::seekOverview,
                                     heightScale = 0.8f,
                                 )
-                                TimelineLabels(
-                                    seed.gameStartMs,
-                                    (seed.gameStartMs * 3 + seed.gameEndMs) / 4,
-                                    (seed.gameStartMs + seed.gameEndMs) / 2,
-                                )
-                                WholeTimeline(
-                                    windowStartMs = (seed.gameStartMs + seed.gameEndMs) / 2,
-                                    windowEndMs = seed.gameEndMs,
-                                    cuts = sortedCuts,
-                                    joinedGaps = joinedGaps,
-                                    ignored = visibleIgnoredIntervals,
-                                    suggestions = activeSuggestions,
-                                    appliedSuggestionIds = appliedSuggestionIds,
-                                    userRemovedSuggestionIds = userRemovedSuggestionIds,
-                                    userRemovedCleanupCutIds = userRemovedCleanupCutIds,
-                                    selectedSuggestionId = selectedSuggestionId,
-                                    selectedCutIds = selectedRally?.cutIds.orEmpty(),
-                                    effectiveIds = effectiveIds,
-                                    confidenceThreshold = draft.confidenceReviewThreshold,
-                                    reviewedCutIds = draft.reviewedCutIds,
-                                    playheadMs = playbackPositionMs,
-                                    serveMarkers = if (draft.scoreTracking.enabled) preparedScoreOverlay.tracking.serveMarkers else emptyList(),
-                                    sideSwitchMarkers = if (draft.scoreTracking.enabled) preparedScoreOverlay.tracking.sideSwitchMarkers else emptyList(),
-                                    selectedScoreMarkerId = selectedScoreMarkerId,
-                                    onMarkerSelect = { markerId, timestampMs ->
-                                        selectedScoreMarkerId = markerId
-                                        seekTo(timestampMs)
-                                    },
-                                    onSeek = { time, id, suggestionId ->
-                                        if (suggestionId != null) {
-                                            activeSuggestions.firstOrNull { it.fragmentId() == suggestionId }
-                                                ?.let(::selectSuggestion)
-                                        } else {
-                                            id?.let {
-                                                selectedSuggestionId = null
-                                                selectedId = editableRallies.firstOrNull { rally -> it in rally.cutIds }?.id ?: it
-                                            }
-                                            seekTo(time)
-                                        }
-                                    },
-                                    heightScale = 0.8f,
-                                )
-                                TimelineLabels(
-                                    (seed.gameStartMs + seed.gameEndMs) / 2,
-                                    (seed.gameStartMs + seed.gameEndMs * 3) / 4,
-                                    seed.gameEndMs,
-                                )
-                                TimelineLegend()
                             }
                             if (message.isNotBlank()) {
                                 Surface(color = Color(0xFFFFE2D8), shape = RoundedCornerShape(10.dp)) {
@@ -3966,14 +4510,12 @@ private fun EditorScreen(
                                     }
                                     SmallButton("‹", enabled = selectedIndex > 0) {
                                         editableRallies.getOrNull(selectedIndex - 1)?.let {
-                                            selectedId = it.id
-                                            seekTo(it.keepStartMs)
+                                            selectRally(it.id, it.keepStartMs)
                                         }
                                     }
                                     SmallButton("›", enabled = selectedIndex in 0..<editableRallies.lastIndex) {
                                         editableRallies.getOrNull(selectedIndex + 1)?.let {
-                                            selectedId = it.id
-                                            seekTo(it.keepStartMs)
+                                            selectRally(it.id, it.keepStartMs)
                                         }
                                     }
                                 },
@@ -4087,10 +4629,12 @@ private fun EditorScreen(
                             MarkingTools(
                                 draft = draft,
                                 playbackPositionMs = playbackPositionMs,
+                                minimumMs = seed.gameStartMs,
+                                maximumMs = seed.gameEndMs,
                                 flat = true,
                                 onDraft = ::updateDraft,
                                 onManualCompleted = { cut ->
-                                    selectedId = cut.id
+                                    selectRally(cut.id)
                                     message = "Added ${cut.id} from ${preciseTime(cut.keepStartMs)} to ${preciseTime(cut.keepEndMs)}"
                                 },
                                 onMessage = { message = it },
@@ -4162,11 +4706,6 @@ private fun EditorScreen(
                                             updateDraft {
                                                 it.copy(
                                                     renderScoreOverlay = enabled,
-                                                    renderScoreTimeline = if (enabled) {
-                                                        it.renderScoreTimeline
-                                                    } else {
-                                                        false
-                                                    },
                                                 )
                                             }
                                         },
@@ -4187,7 +4726,7 @@ private fun EditorScreen(
                                         enabled = draft.scoreTracking.enabled && draft.renderScoreOverlay,
                                         onCheckedChange = { enabled ->
                                             updateDraft {
-                                                it.copy(renderScoreTimeline = it.renderScoreOverlay && enabled)
+                                                it.copy(renderScoreTimeline = enabled)
                                             }
                                         },
                                     )
@@ -4208,17 +4747,10 @@ private fun EditorScreen(
             Column(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(compactEditorScroll)
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Box(Modifier.guidedTourTarget("editor-header", guidedTourTargets)) {
-                    sourceControls(
-                        editorSummary,
-                        { showEditorSettings = true },
-                    )
-                }
-
             EditorWorkflow()
             CurrentSourceCard(seed.displayName, seed.ranges.size)
 
@@ -4235,13 +4767,12 @@ private fun EditorScreen(
                     )
                     if (sourceAvailable == false) {
                         Button(
-                            enabled = !relinkingSource,
+                            enabled = !relinkingSource && !savingBeforeRelink,
                             onClick = {
-                                store.save(draft)
-                                onRelink()
+                                saveAndRelink()
                             },
                         ) {
-                            Text(if (relinkingSource) "Validating…" else "Re-link video")
+                            Text(if (savingBeforeRelink) "Saving edits…" else if (relinkingSource) "Validating…" else "Re-link video")
                         }
                     }
                 }
@@ -4250,7 +4781,6 @@ private fun EditorScreen(
             SectionCard(
                 "YOUR FINAL VIDEO",
                 "${compactTime(totalFinalMs)} · ${effectiveRallies.size} clips included",
-                modifier = Modifier.guidedTourTarget("editor-export", guidedTourTargets),
             ) {
                 Text(
                     if (reviewAttentionCount == 0) "Everything that needs attention has been checked."
@@ -4283,117 +4813,6 @@ private fun EditorScreen(
                         },
                     )
                 }
-                if (draft.scoreTracking.enabled) {
-                    Row(
-                        modifier = Modifier.guidedTourTarget(
-                            "editor-score-overlay",
-                            guidedTourTargets,
-                        ),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("Add scores to the final video", fontWeight = FontWeight.SemiBold)
-                            Text("Preview the scoreboard and include it when you save", fontSize = 12.sp, color = Muted)
-                        }
-                        Switch(
-                            checked = draft.renderScoreOverlay,
-                            onCheckedChange = { enabled ->
-                                updateDraft {
-                                    it.copy(
-                                        renderScoreOverlay = enabled,
-                                        renderScoreTimeline = if (enabled) it.renderScoreTimeline else false,
-                                    )
-                                }
-                            },
-                        )
-                    }
-                    if (draft.renderScoreOverlay) {
-                        ScoreVisibilityOptions(
-                            fade = draft.fadeScoreOverlay,
-                            onChange = { fade ->
-                                exportPreferences.edit().putBoolean("fadeScoreOverlay", fade).apply()
-                                updateDraft { it.copy(fadeScoreOverlay = fade) }
-                            },
-                            modifier = Modifier.padding(start = 18.dp),
-                        )
-                        Row(
-                            modifier = Modifier.padding(start = 18.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text("Show the point history", fontWeight = FontWeight.SemiBold)
-                                Text(
-                                    "Show the two team rails beside the score when a new point starts",
-                                    fontSize = 12.sp,
-                                    color = Muted,
-                                )
-                            }
-                            Switch(
-                                checked = draft.renderScoreTimeline,
-                                onCheckedChange = { enabled ->
-                                    updateDraft {
-                                        it.copy(renderScoreTimeline = it.renderScoreOverlay && enabled)
-                                    }
-                                },
-                            )
-                        }
-                    }
-                }
-                HorizontalDivider(color = Rail)
-                if (exportState.status == "running") {
-                    LinearProgressIndicator(
-                        progress = { exportState.progress / 100f },
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                    )
-                    Text(exportState.detail, color = Muted, fontSize = 11.sp)
-                } else if (exportState.status == "queued") {
-                    Text(exportState.detail, color = Green, fontSize = 11.sp)
-                } else if (exportState.detail.isNotBlank()) {
-                    Text(
-                        exportState.detail,
-                        color = if (exportState.status == "failed") Danger else Green,
-                        fontSize = 11.sp,
-                    )
-                }
-                Button(
-                    enabled = finalIntervals.isNotEmpty() && !exportPending,
-                    onClick = {
-                        pendingExportIntervals = finalIntervals
-                        exportLauncher.launch(exportFilename(seed.displayName))
-                    },
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                ) {
-                    Text(if (exportPending) "Creating your video…" else "Save final video", fontWeight = FontWeight.Bold)
-                }
-                OutlinedButton(
-                    enabled = finalIntervals.isNotEmpty(),
-                    onClick = {
-                        youtubeChaptersStatus = null
-                        showYouTubeChapters = true
-                    },
-                    modifier = Modifier.fillMaxWidth().testTag("youtube-chapters-button"),
-                ) { Text("YouTube chapters") }
-                if (exportPending) {
-                    TextButton(
-                        onClick = {
-                            context.startService(
-                                Intent(context, ExportService::class.java)
-                                    .setAction(ExportService.ACTION_CANCEL)
-                                    .putExtra(ExportService.EXTRA_JOB_ID, exportState.jobId),
-                            )
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) { Text(if (exportState.status == "queued") "Remove from queue" else "Cancel export", color = Danger) }
-                }
-                TextButton(
-                    onClick = { showProjectOptions = true },
-                    modifier = Modifier.align(Alignment.CenterHorizontally),
-                ) { Text("Project options", color = Muted) }
-                Text(
-                    "The finished video and optional project files stay on this device.",
-                    color = Muted,
-                    fontSize = 11.sp,
-                )
             }
 
             ScoreTrackingPanel(
@@ -4412,32 +4831,7 @@ private fun EditorScreen(
                     sideSwitchEnabled = project.sideSwitchEnabled,
                     modifier = Modifier.guidedTourTarget("editor-score-panel", guidedTourTargets),
                     toggleModifier = Modifier.guidedTourTarget("editor-score-toggle", guidedTourTargets),
-                    onEnabledChange = { enabled ->
-                        updateDraft { it.copy(scoreTracking = it.scoreTracking.copy(enabled = enabled)) }
-                        val missingRequestedScoreOutput = project.servingSide == null ||
-                            (project.sideSwitchEnabled && project.sideSwitch == null)
-                        if (enabled && missingRequestedScoreOutput &&
-                            project.servingSideStatus != ServingSideAnalysisStatus.QUEUED &&
-                            project.servingSideStatus != ServingSideAnalysisStatus.ANALYZING
-                        ) {
-                            if (sourceAvailable == false) {
-                                message = "Re-link the source video to prepare score tracking"
-                            } else {
-                                message = "Preparing score markers"
-                                scope.launch {
-                                    val queued = withContext(Dispatchers.IO) {
-                                        NativeProjectStore.updateServingSideStatus(
-                                            context,
-                                            project.id,
-                                            ServingSideAnalysisStatus.QUEUED,
-                                        )
-                                    }
-                                    queued?.let(onProjectUpdated)
-                                    ProjectAnalysisService.enqueueServingSide(context, project.id)
-                                }
-                            }
-                        }
-                    },
+                    onEnabledChange = ::setScoreTrackingEnabled,
                     onTracking = { tracking -> updateDraft { it.copy(scoreTracking = tracking) } },
                     onSelect = { markerId, timestampMs ->
                         selectedScoreMarkerId = markerId
@@ -4450,42 +4844,16 @@ private fun EditorScreen(
                     modifier = Modifier.guidedTourTarget("editor-video", guidedTourTargets),
                     colors = CardDefaults.cardColors(containerColor = Color.Black),
                 ) {
-                    BoxWithConstraints(Modifier.fillMaxWidth().height(compactPlayerHeightDp.dp)) {
-                        if (!BuildConfig.BLACK_VIDEO_PREVIEW) {
-                            ContentFrame(
-                                player = player,
-                                modifier = Modifier.fillMaxSize(),
-                                surfaceType = SURFACE_TYPE_TEXTURE_VIEW,
-                            )
-                        }
-                        if (draft.renderScoreOverlay && draft.scoreTracking.enabled) {
-                            val (displayWidth, displayHeight) = scoreOverlayDisplaySize(
-                                seed.width, seed.height, seed.rotation,
-                            )
-                            val videoAspect = displayWidth.toFloat() / displayHeight.coerceAtLeast(1)
-                            val containerAspect = maxWidth.value / maxHeight.value.coerceAtLeast(.001f)
-                            val videoModifier = if (containerAspect > videoAspect) {
-                                Modifier.height(maxHeight).width(maxHeight * videoAspect)
-                            } else {
-                                Modifier.width(maxWidth).height(maxWidth / videoAspect)
-                            }
-                            ScoreOverlayPreview(
-                                snapshot = ScoreOverlay.snapshot(preparedScoreOverlay, playbackPositionMs),
-                                timeline = ScoreOverlay.pointTimelineSnapshot(preparedScoreOverlay, playbackPositionMs),
-                                renderTimeline = draft.renderScoreTimeline,
-                                fadeScoreOverlay = draft.fadeScoreOverlay,
-                                modifier = videoModifier.align(Alignment.Center),
-                            )
-                        }
-                        Box(
-                            Modifier
-                                .fillMaxSize()
-                                .clickable(onClick = ::togglePlayback)
-                                .semantics {
-                                    contentDescription = if (isPlaying) "Pause video" else "Play video"
-                                },
-                        )
-                    }
+                    EditorVideoPreview(
+                        seed = seed,
+                        draft = draft,
+                        player = player,
+                        preparedScoreOverlay = preparedScoreOverlay,
+                        playbackPositionMs = playbackPositionMs,
+                        isPlaying = isPlaying,
+                        onTogglePlayback = ::togglePlayback,
+                        modifier = Modifier.fillMaxWidth().height(compactPlayerHeightDp.dp),
+                    )
                 }
                 VideoResizeHandle(description = "Resize phone video player height") { dragDeltaPx ->
                     compactPlayerHeightDp = resizedPlayerHeight(
@@ -4523,95 +4891,17 @@ private fun EditorScreen(
                 compact = true,
                 modifier = Modifier.guidedTourTarget("editor-overview", guidedTourTargets),
             ) {
-                WholeTimeline(
-                    windowStartMs = seed.gameStartMs,
-                    windowEndMs = (seed.gameStartMs + seed.gameEndMs) / 2,
-                    cuts = sortedCuts,
-                    joinedGaps = joinedGaps,
-                    ignored = visibleIgnoredIntervals,
-                    suggestions = activeSuggestions,
-                    appliedSuggestionIds = activeSuggestions.filter {
-                        EditorMath.suggestionEffectiveDecision(draft, it) == SuppressionDecision.SUPPRESS
-                    }.map { it.fragmentId() }.toSet(),
-                    userRemovedSuggestionIds = userRemovedSuggestionIds,
-                    userRemovedCleanupCutIds = userRemovedCleanupCutIds,
-                    selectedSuggestionId = selectedSuggestionId,
+                EditorOverview(
+                    seed = seed,
+                    draft = draft,
+                    derived = derived,
                     selectedCutIds = selectedRally?.cutIds.orEmpty(),
-                    effectiveIds = effectiveIds,
-                    confidenceThreshold = draft.confidenceReviewThreshold,
-                    reviewedCutIds = draft.reviewedCutIds,
-                    playheadMs = playbackPositionMs,
-                    serveMarkers = if (draft.scoreTracking.enabled) preparedScoreOverlay.tracking.serveMarkers else emptyList(),
-                    sideSwitchMarkers = if (draft.scoreTracking.enabled) preparedScoreOverlay.tracking.sideSwitchMarkers else emptyList(),
-                    selectedScoreMarkerId = selectedScoreMarkerId,
-                    onMarkerSelect = { markerId, timestampMs ->
-                        selectedScoreMarkerId = markerId
-                        seekTo(timestampMs)
-                    },
-                    onSeek = { time, id, suggestionId ->
-                        if (suggestionId != null) {
-                            val candidate = suggestionId
-                            activeSuggestions.firstOrNull { it.fragmentId() == candidate }
-                                ?.let(::selectSuggestion)
-                        } else {
-                            id?.let {
-                                selectedSuggestionId = null
-                                selectedId = editableRallies.firstOrNull { rally -> it in rally.cutIds }?.id ?: it
-                            }
-                            seekTo(time)
-                        }
-                    },
-                )
-                TimelineLabels(
-                    seed.gameStartMs,
-                    (seed.gameStartMs * 3 + seed.gameEndMs) / 4,
-                    (seed.gameStartMs + seed.gameEndMs) / 2,
-                )
-                WholeTimeline(
-                    windowStartMs = (seed.gameStartMs + seed.gameEndMs) / 2,
-                    windowEndMs = seed.gameEndMs,
-                    cuts = sortedCuts,
-                    joinedGaps = joinedGaps,
-                    ignored = visibleIgnoredIntervals,
-                    suggestions = activeSuggestions,
-                    appliedSuggestionIds = activeSuggestions.filter {
-                        EditorMath.suggestionEffectiveDecision(draft, it) == SuppressionDecision.SUPPRESS
-                    }.map { it.fragmentId() }.toSet(),
-                    userRemovedSuggestionIds = userRemovedSuggestionIds,
-                    userRemovedCleanupCutIds = userRemovedCleanupCutIds,
                     selectedSuggestionId = selectedSuggestionId,
-                    selectedCutIds = selectedRally?.cutIds.orEmpty(),
-                    effectiveIds = effectiveIds,
-                    confidenceThreshold = draft.confidenceReviewThreshold,
-                    reviewedCutIds = draft.reviewedCutIds,
                     playheadMs = playbackPositionMs,
-                    serveMarkers = if (draft.scoreTracking.enabled) preparedScoreOverlay.tracking.serveMarkers else emptyList(),
-                    sideSwitchMarkers = if (draft.scoreTracking.enabled) preparedScoreOverlay.tracking.sideSwitchMarkers else emptyList(),
                     selectedScoreMarkerId = selectedScoreMarkerId,
-                    onMarkerSelect = { markerId, timestampMs ->
-                        selectedScoreMarkerId = markerId
-                        seekTo(timestampMs)
-                    },
-                    onSeek = { time, id, suggestionId ->
-                        if (suggestionId != null) {
-                            val candidate = suggestionId
-                            activeSuggestions.firstOrNull { it.fragmentId() == candidate }
-                                ?.let(::selectSuggestion)
-                        } else {
-                            id?.let {
-                                selectedSuggestionId = null
-                                selectedId = editableRallies.firstOrNull { rally -> it in rally.cutIds }?.id ?: it
-                            }
-                            seekTo(time)
-                        }
-                    },
+                    onMarkerSelect = ::selectScoreMarker,
+                    onSeek = ::seekOverview,
                 )
-                TimelineLabels(
-                    (seed.gameStartMs + seed.gameEndMs) / 2,
-                    (seed.gameStartMs + seed.gameEndMs * 3) / 4,
-                    seed.gameEndMs,
-                )
-                TimelineLegend()
             }
 
             SectionCard(
@@ -4622,8 +4912,7 @@ private fun EditorScreen(
                 headerActions = {
                     SmallButton("Previous", enabled = selectedIndex > 0) {
                         editableRallies.getOrNull(selectedIndex - 1)?.let {
-                            selectedId = it.id
-                            seekTo(it.keepStartMs)
+                            selectRally(it.id, it.keepStartMs)
                         }
                     }
                     Text(
@@ -4636,8 +4925,7 @@ private fun EditorScreen(
                     )
                     SmallButton("Next", enabled = selectedIndex in 0..<editableRallies.lastIndex) {
                         editableRallies.getOrNull(selectedIndex + 1)?.let {
-                            selectedId = it.id
-                            seekTo(it.keepStartMs)
+                            selectRally(it.id, it.keepStartMs)
                         }
                     }
                 },
@@ -4732,6 +5020,7 @@ private fun EditorScreen(
                             userRemovedSuggestionIds = userRemovedSuggestionIds,
                             userRemoved = selectedRally.cutIds.any { it in userRemovedCleanupCutIds },
                             handlesEnabled = selectedSuggestion == null,
+                            halfHeightCoreHandles = true,
                             onSeek = ::seekTo,
                             onSuggestionSelect = { id ->
                                 activeSuggestions.firstOrNull { it.fragmentId() == id }
@@ -4745,11 +5034,7 @@ private fun EditorScreen(
                     }
                     if (selectedSuggestion == null) {
                     Text(
-                        if (selected.origin == CutOrigin.INFERRED) {
-                            "Orange outer handles adjust padding · green inner handles adjust rally length."
-                        } else {
-                            "Drag the green handles to adjust this rally's exact start and end."
-                        },
+                        "Orange outer handles adjust padding · green inner handles adjust rally length.",
                         fontSize = 12.sp,
                         color = Muted,
                     )
@@ -4776,23 +5061,6 @@ private fun EditorScreen(
                         onClick = ::splitSelectedAtPlayhead,
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text("Split at playhead") }
-                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = {
-                            updateDraft { it.copy(finalPreviewEnabled = false) }
-                            seekTo(selected.keepStartMs)
-                            previewEndMs = selected.keepEndMs
-                            player.play()
-                        }) { Text("Preview rally") }
-                        if (selected.origin == CutOrigin.INFERRED) {
-                            OutlinedButton(onClick = {
-                                updateRallyCuts(selectedRally.cutIds) { cut -> cut.copy(
-                                    keepStartMs = (cut.coreStartMs - draft.beforePaddingMs)
-                                        .coerceAtLeast(seed.gameStartMs),
-                                    keepEndMs = (cut.coreEndMs + draft.afterPaddingMs)
-                                        .coerceAtMost(seed.gameEndMs),
-                                ) }
-                            }) { Text("Reset extra time") }
-                        }
                         if (selected.origin == CutOrigin.MANUAL) {
                             OutlinedButton(onClick = {
                                 val remaining = editableRallies.filterNot { it.id == selectedRally.id }
@@ -4800,10 +5068,9 @@ private fun EditorScreen(
                                     cuts = it.cuts.filterNot { cut -> cut.id in selectedRally.cutIds },
                                     reviewedCutIds = it.reviewedCutIds - selectedRally.cutIds,
                                 ) }
-                                selectedId = remaining.getOrNull((selectedIndex - 1).coerceAtLeast(0))?.id.orEmpty()
+                                selectRally(remaining.getOrNull((selectedIndex - 1).coerceAtLeast(0))?.id.orEmpty())
                             }) { Text("Delete", color = Danger) }
                         }
-                    }
                     }
                 }
             }
@@ -4811,9 +5078,11 @@ private fun EditorScreen(
             MarkingTools(
                 draft = draft,
                 playbackPositionMs = playbackPositionMs,
+                minimumMs = seed.gameStartMs,
+                maximumMs = seed.gameEndMs,
                 onDraft = ::updateDraft,
                 onManualCompleted = { cut ->
-                    selectedId = cut.id
+                    selectRally(cut.id)
                     message = "Added ${cut.id} from ${preciseTime(cut.keepStartMs)} to ${preciseTime(cut.keepEndMs)}"
                 },
                 onMessage = { message = it },
@@ -4874,7 +5143,8 @@ private fun EditorScreen(
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(if (rally.id == selectedRally?.id) Color(0xFFFFEEE8) else Color.Transparent)
-                                .clickable { selectedId = rally.id; seekTo(rally.keepStartMs) }
+                                .clickable { selectRally(rally.id, rally.keepStartMs) }
+                                .testTag("rally-row-${rally.id}")
                                 .padding(vertical = 7.dp, horizontal = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -4911,7 +5181,7 @@ private fun EditorScreen(
             if (displayAnalysisMeasurements) AnalysisMeasurementsCard(project.analysisMeasurements)
 
             if (BuildConfig.DEBUG) {
-                TextButton(onClick = { context.startActivity(Intent(context, MainActivity::class.java)) }) {
+                TextButton(onClick = { context.startActivity(Intent().setClassName(context, "com.volleycut.nativeanalysis.MainActivity")) }) {
                     Text("Benchmark tools")
                 }
             }
@@ -4925,7 +5195,38 @@ private fun EditorScreen(
             GuidedTourStage.EDITOR,
             guidedTourTargets,
             scoreTrackingEnabled = draft.scoreTracking.enabled,
+            hasRallies = editableRallies.isNotEmpty(),
             restartSignal = guidedTourRestartSignal,
+            onStepChanged = { step ->
+                if (step != null) {
+                    player.pause()
+                    player.setScrubbingModeEnabled(false)
+                    previewEndMs = null
+                    when (step.workspace) {
+                        GuidedTourWorkspace.RALLY, GuidedTourWorkspace.RALLY_LIST, GuidedTourWorkspace.ADD_RALLY -> {
+                            rallyLayout = true
+                            showRallyExport = false
+                            desktopTab = DesktopEditorTab.REVIEW
+                            rallyWorkspace.initialized = true
+                            rallyWorkspace.browsing = step.workspace != GuidedTourWorkspace.RALLY
+                            rallyWorkspace.addingMissing = step.workspace == GuidedTourWorkspace.ADD_RALLY
+                            rallyWorkspace.showTimeline = true
+                            rallyWorkspace.editingRally = selectedRally != null && !rallyWorkspace.browsing
+                            rallyWorkspace.focus = rallyQueue.firstOrNull { it.rallyId in selectedRally?.cutIds.orEmpty() }
+                            rallyWorkspace.lastSelection = selectedRally?.id
+                        }
+                        GuidedTourWorkspace.EDITOR -> {
+                            rallyLayout = false
+                            showRallyExport = false
+                            desktopTab = DesktopEditorTab.REVIEW
+                        }
+                        GuidedTourWorkspace.EXPORT -> {
+                            showRallyExport = true
+                            desktopTab = DesktopEditorTab.EXPORT
+                        }
+                    }
+                }
+            },
         )
         if (showYouTubeChapters) {
             YouTubeChaptersDialog(
@@ -4945,9 +5246,10 @@ private fun EditorScreen(
                     youtubeChaptersStatus = "Copied. Paste these chapters into your YouTube description."
                 },
                 onSaveTextFile = { text, filename ->
-                    pendingYouTubeChaptersText = text
                     youtubeChaptersStatus = null
-                    youtubeChaptersLauncher.launch(filename)
+                    exportRequests.prepare(EditorExportKind.CHAPTERS, project.id, exportRequestStore) {
+                        PendingEditorExport.Text(EditorExportKind.CHAPTERS, project.id, filename, "$text\n")
+                    }
                 },
                 onDismiss = {
                     showYouTubeChapters = false
@@ -4958,13 +5260,109 @@ private fun EditorScreen(
     }
 }
 
+@OptIn(markerClass = [UnstableApi::class])
+@Composable
+private fun EditorVideoPreview(
+    seed: EditorSeed,
+    draft: EditorDraft,
+    player: ExoPlayer,
+    preparedScoreOverlay: PreparedScoreOverlay,
+    playbackPositionMs: Long,
+    isPlaying: Boolean,
+    onTogglePlayback: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    BoxWithConstraints(modifier) {
+        if (!BuildConfig.BLACK_VIDEO_PREVIEW) {
+            ContentFrame(
+                player = player,
+                modifier = Modifier.fillMaxSize(),
+                surfaceType = SURFACE_TYPE_TEXTURE_VIEW,
+            )
+        }
+        if (draft.renderScoreOverlay && draft.scoreTracking.enabled) {
+            val (displayWidth, displayHeight) = scoreOverlayDisplaySize(
+                seed.width,
+                seed.height,
+                seed.rotation,
+            )
+            val videoAspect = displayWidth.toFloat() / displayHeight.coerceAtLeast(1)
+            val containerAspect = maxWidth.value / maxHeight.value.coerceAtLeast(.001f)
+            val videoModifier = if (containerAspect > videoAspect) {
+                Modifier.height(maxHeight).width(maxHeight * videoAspect)
+            } else {
+                Modifier.width(maxWidth).height(maxWidth / videoAspect)
+            }
+            ScoreOverlayPreview(
+                snapshot = ScoreOverlay.snapshot(preparedScoreOverlay, playbackPositionMs),
+                timeline = ScoreOverlay.pointTimelineSnapshot(preparedScoreOverlay, playbackPositionMs),
+                renderTimeline = draft.renderScoreTimeline,
+                fadeScoreOverlay = draft.fadeScoreOverlay,
+                modifier = videoModifier.align(Alignment.Center),
+            )
+        }
+        Box(
+            Modifier
+                .fillMaxSize()
+                .clickable(onClick = onTogglePlayback)
+                .semantics {
+                    contentDescription = if (isPlaying) "Pause video" else "Play video"
+                },
+        )
+    }
+}
+
+@Composable
+private fun EditorOverview(
+    seed: EditorSeed,
+    draft: EditorDraft,
+    derived: EditorDerivedState,
+    selectedCutIds: Set<String>,
+    selectedSuggestionId: String?,
+    playheadMs: Long,
+    selectedScoreMarkerId: String?,
+    onMarkerSelect: (String, Long) -> Unit,
+    onSeek: (Long, String?, String?) -> Unit,
+    heightScale: Float = 1f,
+) {
+    val midpoint = (seed.gameStartMs + seed.gameEndMs) / 2
+    repeat(2) { half ->
+        val start = if (half == 0) seed.gameStartMs else midpoint
+        val end = if (half == 0) midpoint else seed.gameEndMs
+        WholeTimeline(
+            windowStartMs = start,
+            windowEndMs = end,
+            cuts = derived.sortedCuts,
+            joinedGaps = derived.joinedGaps,
+            ignored = derived.visibleIgnoredIntervals,
+            suggestions = derived.activeSuggestions,
+            appliedSuggestionIds = derived.appliedSuggestionIds,
+            userRemovedSuggestionIds = derived.userRemovedSuggestionIds,
+            userRemovedCleanupCutIds = derived.userRemovedCleanupCutIds,
+            selectedSuggestionId = selectedSuggestionId,
+            selectedCutIds = selectedCutIds,
+            effectiveIds = derived.effectiveIds,
+            confidenceThreshold = draft.confidenceReviewThreshold,
+            reviewedCutIds = draft.reviewedCutIds,
+            playheadMs = playheadMs,
+            serveMarkers = if (draft.scoreTracking.enabled) derived.preparedScoreOverlay.tracking.serveMarkers else emptyList(),
+            sideSwitchMarkers = if (draft.scoreTracking.enabled) derived.preparedScoreOverlay.tracking.sideSwitchMarkers else emptyList(),
+            selectedScoreMarkerId = selectedScoreMarkerId,
+            onMarkerSelect = onMarkerSelect,
+            onSeek = onSeek,
+            heightScale = heightScale,
+        )
+        TimelineLabels(start, (start + end) / 2, end)
+    }
+    TimelineLegend()
+}
+
 @Composable
 private fun LargeScreenEditorLayout(
     leftPaneWidthDp: Float,
     rightPaneWidthDp: Float,
     onLeftPaneWidthChange: (Float) -> Unit,
     onRightPaneWidthChange: (Float) -> Unit,
-    header: @Composable () -> Unit,
     leftPane: @Composable ColumnScope.() -> Unit,
     centerPane: @Composable ColumnScope.() -> Unit,
     rightPane: @Composable ColumnScope.() -> Unit,
@@ -4973,9 +5371,6 @@ private fun LargeScreenEditorLayout(
     Column(
         modifier = Modifier.fillMaxSize().background(Paper),
     ) {
-        Box(
-            Modifier.fillMaxWidth().padding(start = 10.dp, top = 4.dp, end = 10.dp, bottom = 2.dp),
-        ) { header() }
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
             val sidePaneBudgetDp = (
                 maxWidth.value - DESKTOP_CENTER_PANE_MIN_WIDTH_DP - DESKTOP_PANE_HORIZONTAL_CHROME_DP
@@ -5144,8 +5539,17 @@ private fun ScoreVisibilityOptions(
 }
 
 @Composable
+internal fun ProjectSaveErrorDialog(message: String, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Could not save project") },
+        text = { Text(message) },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+    )
+}
+
+@Composable
 private fun LargeScreenExportLayout(
-    header: @Composable () -> Unit,
     mp4Option: @Composable ColumnScope.() -> Unit,
     chaptersOption: @Composable ColumnScope.() -> Unit,
     projectOption: @Composable ColumnScope.() -> Unit,
@@ -5153,9 +5557,6 @@ private fun LargeScreenExportLayout(
     Column(
         modifier = Modifier.fillMaxSize().background(Paper),
     ) {
-        Box(
-            Modifier.fillMaxWidth().padding(start = 10.dp, top = 4.dp, end = 10.dp, bottom = 2.dp),
-        ) { header() }
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -5254,6 +5655,7 @@ private fun DesktopRallyLedger(
                         .clip(RoundedCornerShape(6.dp))
                         .background(if (rally.id == selectedId) Acid.copy(alpha = .5f) else Color.Transparent)
                         .clickable { onSelect(rally) }
+                        .testTag("rally-row-${rally.id}")
                         .padding(horizontal = 7.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -5617,12 +6019,6 @@ internal fun ScoreTrackingPanel(
                         modifier = Modifier.weight(1f),
                     ) { Text("⇄ Add team switch", fontSize = 11.sp) }
                 }
-                Text(
-                    "At ${preciseTime(currentTimestampMs)}",
-                    color = Muted,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp,
-                )
             }
     }
     if (desktop) {
@@ -6022,6 +6418,7 @@ private fun ScoreOverlayPreview(
                             color = foreground,
                             textAlign = TextAlign.Center,
                             fontSize = with(density) { layout.fontSize.toSp() },
+                            lineHeight = with(density) { layout.fontSize.toSp() },
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -6183,14 +6580,14 @@ private fun SectionCard(
 }
 
 @Composable
-private fun PlayerControls(
+internal fun PlayerControls(
     playing: Boolean,
     positionMs: Long,
     durationMs: Long,
-    playbackRate: Float,
+    playbackRate: Double,
     desktop: Boolean = false,
     onToggle: () -> Unit,
-    onRate: (Float) -> Unit,
+    onRate: (Double) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var rateExpanded by remember { mutableStateOf(false) }
@@ -6218,14 +6615,14 @@ private fun PlayerControls(
                     onClick = { rateExpanded = true },
                     modifier = Modifier.fillMaxWidth().height(34.dp),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                ) { Text("Speed · ${playbackRate.toInt()}x", fontSize = 10.sp, maxLines = 1) }
+                ) { Text("Speed · ${PortableReviewPreferences.playbackRateLabel(playbackRate)}", fontSize = 10.sp, maxLines = 1) }
                 DropdownMenu(
                     expanded = rateExpanded,
                     onDismissRequest = { rateExpanded = false },
                 ) {
-                    listOf(1f, 2f, 4f, 8f).forEach { rate ->
+                    PortableReviewPreferences.playbackRates(playbackRate).forEach { rate ->
                         DropdownMenuItem(
-                            text = { Text("${rate.toInt()}x") },
+                            text = { Text("${PortableReviewPreferences.playbackRateLabel(rate)}") },
                             onClick = {
                                 rateExpanded = false
                                 onRate(rate)
@@ -6257,14 +6654,14 @@ private fun PlayerControls(
                     OutlinedButton(
                         onClick = { rateExpanded = true },
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                    ) { Text("Speed · ${playbackRate.toInt()}x") }
+                    ) { Text("Speed · ${PortableReviewPreferences.playbackRateLabel(playbackRate)}") }
                     DropdownMenu(
                         expanded = rateExpanded,
                         onDismissRequest = { rateExpanded = false },
                     ) {
-                        listOf(1f, 2f, 4f, 8f).forEach { rate ->
+                        PortableReviewPreferences.playbackRates(playbackRate).forEach { rate ->
                             DropdownMenuItem(
-                                text = { Text("${rate.toInt()}x") },
+                                text = { Text("${PortableReviewPreferences.playbackRateLabel(rate)}") },
                                 onClick = {
                                     rateExpanded = false
                                     onRate(rate)
@@ -6455,7 +6852,9 @@ internal fun WholeTimeline(
     onMarkerSelect: (String, Long) -> Unit,
     onSeek: (Long, String?, String?) -> Unit,
     heightScale: Float = 1f,
+    onScrubbingChange: (Boolean) -> Unit = {},
 ) {
+    val scrub by rememberUpdatedState(onScrubbingChange)
     val resolvedHeightScale = heightScale.coerceIn(0.5f, 1f)
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val density = LocalDensity.current
@@ -6488,6 +6887,17 @@ internal fun WholeTimeline(
                 .clip(RoundedCornerShape(9.dp))
                 .background(TimelineTrackColor)
                 .semantics {
+                    progressBarRangeInfo = ProgressBarRangeInfo(
+                        playheadMs.coerceIn(windowStartMs, windowEndMs).toFloat(),
+                        windowStartMs.toFloat()..windowEndMs.toFloat())
+                    setProgress { value ->
+                        if (!value.isFinite()) false else {
+                            val time = value.toLong().coerceIn(windowStartMs, windowEndMs)
+                            onSeek(time, cuts.lastOrNull { time in it.keepStartMs..it.keepEndMs }?.id,
+                                suggestions.lastOrNull { time >= it.startMs() && time <= it.endMs() }?.fragmentId())
+                            true
+                        }
+                    }
                     contentDescription = if (suggestions.isEmpty()) "Game timeline"
                     else "Game timeline with ${suggestions.size} cleanup suggestions: " +
                         suggestions.joinToString { suggestion ->
@@ -6525,7 +6935,9 @@ internal fun WholeTimeline(
                 }
                 .pointerInput(windowStartMs, windowEndMs) {
                     detectHorizontalDragGestures(
-                        onDragStart = { onSeek(timeAt(it.x), null, null) },
+                        onDragStart = { scrub(true); onSeek(timeAt(it.x), null, null) },
+                        onDragEnd = { scrub(false) },
+                        onDragCancel = { scrub(false) },
                         onHorizontalDrag = { change, _ -> change.consume(); onSeek(timeAt(change.position.x), null, null) },
                     )
                 },
@@ -6787,7 +7199,7 @@ private fun KeepRemoveToggle(
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         OutlinedButton(
             onClick = onKeep,
-            modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+            modifier = Modifier.weight(1f).heightIn(min = 44.dp).testTag("editor-rally-keep"),
             border = BorderStroke(1.dp, if (keepSelected) Green else Rail),
             colors = ButtonDefaults.outlinedButtonColors(
                 containerColor = if (keepSelected) Color(0xFFE6F4DF) else Color.White,
@@ -6796,7 +7208,7 @@ private fun KeepRemoveToggle(
         ) { Text(if (keepSelected) "✓ Keep" else "Keep", fontWeight = FontWeight.Bold) }
         OutlinedButton(
             onClick = onRemove,
-            modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+            modifier = Modifier.weight(1f).heightIn(min = 44.dp).testTag("editor-rally-remove"),
             border = BorderStroke(1.dp, if (removeSelected) SuppressionRed else Rail),
             colors = ButtonDefaults.outlinedButtonColors(
                 containerColor = when {
@@ -6831,6 +7243,7 @@ private fun FocusTimeline(
     userRemovedSuggestionIds: Set<String>,
     userRemoved: Boolean,
     handlesEnabled: Boolean,
+    halfHeightCoreHandles: Boolean = false,
     onSeek: (Long) -> Unit,
     onSuggestionSelect: (String) -> Unit,
     onStartChange: (Long) -> Unit,
@@ -6952,14 +7365,14 @@ private fun FocusTimeline(
                 )
                 .border(3.dp, Orange, RoundedCornerShape(8.dp)),
         )
-        val coreHandleWidth = 12.dp
+        val coreHandleWidth = if (halfHeightCoreHandles) 44.dp else 12.dp
         val coreHandlePx = with(density) { coreHandleWidth.toPx() }
         Box(
             Modifier
                 .align(Alignment.BottomStart)
                 .offset { IntOffset((xAt(cut.coreStartMs) - coreHandlePx / 2).roundToInt(), 0) }
                 .width(coreHandleWidth)
-                .height(27.dp)
+                .height(if (halfHeightCoreHandles) 44.dp else 27.dp)
                 .semantics { contentDescription = "Adjust rally start at ${preciseTime(cut.coreStartMs)}" }
                 .draggable(
                     orientation = Orientation.Horizontal,
@@ -6967,15 +7380,20 @@ private fun FocusTimeline(
                         onCoreStartChange(cut.coreStartMs + deltaToMs(delta))
                     },
                 )
-                .background(Color.White.copy(alpha = .75f), RoundedCornerShape(6.dp))
-                .border(3.dp, Green, RoundedCornerShape(6.dp)),
-        )
+                .then(if (halfHeightCoreHandles) Modifier else Modifier
+                    .background(Color.White.copy(alpha = .75f), RoundedCornerShape(6.dp))
+                    .border(3.dp, Green, RoundedCornerShape(6.dp))),
+            contentAlignment = Alignment.BottomCenter,
+        ) {
+            if (halfHeightCoreHandles) Box(Modifier.padding(bottom = 2.dp).width(10.dp).height(20.dp)
+                .background(Green, RoundedCornerShape(4.dp)).border(2.dp, Color.White, RoundedCornerShape(4.dp)))
+        }
         Box(
             Modifier
                 .align(Alignment.BottomStart)
                 .offset { IntOffset((xAt(cut.coreEndMs) - coreHandlePx / 2).roundToInt(), 0) }
                 .width(coreHandleWidth)
-                .height(27.dp)
+                .height(if (halfHeightCoreHandles) 44.dp else 27.dp)
                 .semantics { contentDescription = "Adjust rally end at ${preciseTime(cut.coreEndMs)}" }
                 .draggable(
                     orientation = Orientation.Horizontal,
@@ -6983,9 +7401,14 @@ private fun FocusTimeline(
                         onCoreEndChange(cut.coreEndMs + deltaToMs(delta))
                     },
                 )
-                .background(Color.White.copy(alpha = .75f), RoundedCornerShape(6.dp))
-                .border(3.dp, Green, RoundedCornerShape(6.dp)),
-        )
+                .then(if (halfHeightCoreHandles) Modifier else Modifier
+                    .background(Color.White.copy(alpha = .75f), RoundedCornerShape(6.dp))
+                    .border(3.dp, Green, RoundedCornerShape(6.dp))),
+            contentAlignment = Alignment.BottomCenter,
+        ) {
+            if (halfHeightCoreHandles) Box(Modifier.padding(bottom = 2.dp).width(10.dp).height(20.dp)
+                .background(Green, RoundedCornerShape(4.dp)).border(2.dp, Color.White, RoundedCornerShape(4.dp)))
+        }
         }
     }
 }
@@ -7005,6 +7428,8 @@ private fun TimelineLabels(start: Long, middle: Long, end: Long) {
 private fun MarkingTools(
     draft: EditorDraft,
     playbackPositionMs: Long,
+    minimumMs: Long,
+    maximumMs: Long,
     flat: Boolean = false,
     onDraft: ((EditorDraft) -> EditorDraft) -> Unit,
     onManualCompleted: (EditableCut) -> Unit,
@@ -7028,12 +7453,7 @@ private fun MarkingTools(
                             val end = max(startMark, playbackPositionMs)
                             if (end - start < MIN_MARK_MS) onMessage("A rally must be at least 0.1 seconds")
                             else {
-                                val cut = EditableCut(
-                                    id = EditorMath.nextId("M", draft.cuts.map { it.id }),
-                                    coreStartMs = start, coreEndMs = end,
-                                    keepStartMs = start, keepEndMs = end,
-                                    confidence = 1f, included = true, origin = CutOrigin.MANUAL,
-                                )
+                                val cut = EditorMath.newManualCut(draft, start, end, minimumMs, maximumMs)
                                 onDraft { it.copy(pendingManualStartMs = null, cuts = it.cuts + cut) }
                                 onManualCompleted(cut)
                             }
@@ -7105,130 +7525,6 @@ private fun SmallButton(label: String, enabled: Boolean = true, onClick: () -> U
     }
 }
 
-internal fun editListJson(seed: EditorSeed, draft: EditorDraft, intervals: List<FinalCutInterval>) =
-    JSONObject().apply {
-        put("schemaVersion", 2)
-        put("method", "android-editor-v3-suppression")
-        put("modelId", seed.rallyModelId)
-        put("modelLabel", RallyModels.label(seed.rallyModelId))
-        put("sourceName", seed.displayName)
-        put("sourceUri", seed.sourceUri)
-        put("sourceDuration", seed.durationMs / 1_000.0)
-        put("gameStartSeconds", seed.gameStartMs / 1_000.0)
-        put("gameEndSeconds", seed.gameEndMs / 1_000.0)
-        put("sourceRevision", seed.sourceRevision)
-        put("beforePaddingSeconds", draft.beforePaddingMs / 1_000.0)
-        put("afterPaddingSeconds", draft.afterPaddingMs / 1_000.0)
-        put("joinGapSeconds", draft.joinGapMs / 1_000.0)
-        put("outputDuration", EditorMath.totalFinalMs(intervals) / 1_000.0)
-        put("policyContractVersion", draft.suppressionContractVersion)
-        put("selectedSuppressionPolicy", draft.selectedSuppressionPolicy.wireName)
-        put("recordedSuppressionPolicy", draft.selectedSuppressionPolicy.recordedPolicy)
-        put("suppressionInitialBehavior", draft.suppressionInitialBehavior.wireName)
-        put("defaultSuppressionScope", SuppressionScope.WHOLE_RALLY.wireName)
-        put("suppression", seed.suppression?.let { analysis -> JSONObject().apply {
-            put("modelId", analysis.modelId())
-            put("artifactSha256", analysis.artifactSha256())
-            put("weightsSha256", analysis.weightsSha256())
-            put("decoderVersion", analysis.decoderVersion())
-            put("productionComponents", JSONObject().apply {
-                put("allLabelsV2", JSONArray().apply {
-                    seed.productionComponents.allLabelsV2().forEach { interval ->
-                        put(JSONObject().apply {
-                            put("start", interval.start())
-                            put("end", interval.end())
-                            put("confidence", interval.confidence().toDouble())
-                        })
-                    }
-                })
-                put("previousProduction", JSONArray().apply {
-                    seed.productionComponents.previousProduction().forEach { interval ->
-                        put(JSONObject().apply {
-                            put("start", interval.start())
-                            put("end", interval.end())
-                            put("confidence", interval.confidence().toDouble())
-                        })
-                    }
-                })
-            })
-            put("suggestions", JSONArray().apply {
-                analysis.suggestions().forEach { suggestion -> put(JSONObject().apply {
-                    put("logicalId", suggestion.logicalId())
-                    put("fragmentId", suggestion.fragmentId())
-                    put("start", suggestion.startMs() / 1_000.0)
-                    put("end", suggestion.endMs() / 1_000.0)
-                    put("score", suggestion.score().toDouble())
-                    put("sourceProductionIds", JSONArray(suggestion.sourceProductionIds()))
-                    put("eligiblePolicyIds", JSONArray(suggestion.eligiblePolicyIds()))
-                    put("active", suggestion.eligiblePolicyIds().contains(draft.selectedSuppressionPolicy.wireName))
-                    put("explicitDecision", draft.suppressionDecisionOverrides[suggestion.logicalId()]?.wireName ?: JSONObject.NULL)
-                    put("effectiveDecision", EditorMath.suggestionEffectiveDecision(draft, suggestion).wireName)
-                    put("effectiveScope", EditorMath.suggestionEffectiveScope(draft, suggestion).wireName)
-                }) }
-            })
-            put("decisionOverrides", JSONObject().apply {
-                draft.suppressionDecisionOverrides.toSortedMap().forEach { (id, decision) ->
-                    put(id, decision.wireName)
-                }
-            })
-            put("scopeOverrides", JSONObject().apply {
-                draft.suppressionScopeOverrides.toSortedMap().forEach { (id, scope) ->
-                    put(id, scope.wireName)
-                }
-            })
-            put("userTouchedCutIds", JSONArray(draft.userTouchedCutIds.sorted()))
-        }} ?: JSONObject.NULL)
-        put("ranges", JSONArray().apply {
-            intervals.forEach { range -> put(JSONObject().apply {
-                put("start", range.startMs / 1_000.0)
-                put("end", range.endMs / 1_000.0)
-                put("cutIds", JSONArray(range.cutIds))
-                if (range.joinedGaps.isNotEmpty()) put("joinedGaps", JSONArray().apply {
-                    range.joinedGaps.forEach { gap -> put(JSONObject().apply {
-                        put("start", gap.startMs / 1_000.0)
-                        put("end", gap.endMs / 1_000.0)
-                    }) }
-                })
-            }) }
-        })
-        put("cuts", JSONArray().apply {
-            draft.cuts.forEach { cut -> put(JSONObject().apply {
-                put("id", cut.id)
-                put("coreStart", cut.coreStartMs / 1_000.0)
-                put("coreEnd", cut.coreEndMs / 1_000.0)
-                put("keepStart", cut.keepStartMs / 1_000.0)
-                put("keepEnd", cut.keepEndMs / 1_000.0)
-                put("confidence", cut.confidence.toDouble())
-                put("included", cut.included)
-                put("origin", cut.origin.name.lowercase())
-                put("agreement", cut.agreement ?: JSONObject.NULL)
-            }) }
-        })
-        put("ignoredIntervals", JSONArray().apply {
-            draft.ignoredIntervals.forEach { interval -> put(JSONObject().apply {
-                put("id", interval.id)
-                put("start", interval.startMs / 1_000.0)
-                put("end", interval.endMs / 1_000.0)
-                put("reason", interval.reason)
-            }) }
-        })
-        put("materializationProvenance", JSONArray().apply {
-            EditorMath.materialize(draft, seed.suppression).provenance.forEach { segment ->
-                put(JSONObject().apply {
-                    put("start", segment.startMs / 1_000.0)
-                    put("end", segment.endMs / 1_000.0)
-                    put("kind", segment.kind)
-                    put("cutIds", JSONArray(segment.cutIds))
-                    put("suggestionIds", JSONArray(segment.suggestionIds))
-                })
-            }
-        })
-        put("scoreTracking", ScoreTrackingJson.encodeWire(draft.scoreTracking))
-        put("renderScoreOverlay", draft.renderScoreOverlay)
-        put("renderScoreTimeline", draft.renderScoreTimeline)
-        put("fadeScoreOverlay", draft.fadeScoreOverlay)
-    }
-
 private fun exportFilename(sourceName: String): String {
     val base = sourceName.substringBeforeLast('.').replace(Regex("[^A-Za-z0-9._-]+"), "-").trim('-')
     return "${base.ifBlank { "volleysplice" }}-cut.mp4"
@@ -7266,13 +7562,6 @@ private fun sourceDisplayName(context: Context, uri: Uri): String {
         }
     }
     return uri.lastPathSegment ?: "selected-video"
-}
-
-private fun formatBytes(bytes: Long): String = when {
-    bytes >= 1_073_741_824 -> String.format(Locale.US, "%.1f GiB", bytes / 1_073_741_824.0)
-    bytes >= 1_048_576 -> String.format(Locale.US, "%.1f MiB", bytes / 1_048_576.0)
-    bytes >= 1_024 -> String.format(Locale.US, "%.1f KiB", bytes / 1_024.0)
-    else -> "$bytes B"
 }
 
 private fun secondsLabel(seconds: Double): String =

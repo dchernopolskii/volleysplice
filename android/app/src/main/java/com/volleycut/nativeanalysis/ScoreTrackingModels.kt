@@ -131,18 +131,9 @@ internal object ScoreReducer {
                 rallyId = candidate.id,
             )).sortedWith(serveOrder))
         }
-        if (!sideSwitchEnabled) {
-            tracking = tracking.copy(
-                sideSwitchMarkers = tracking.sideSwitchMarkers.filter {
-                    it.origin == ServeMarkerOrigin.MANUAL
-                },
-            )
-        } else if (sideSwitchOutput != null) {
-            tracking = tracking.copy(
-                sideSwitchMarkers = tracking.sideSwitchMarkers.filter {
-                    it.origin == ServeMarkerOrigin.MANUAL
-                },
-            )
+        // Saved corrections remain authoritative until a new draft is created by reset.
+        // Disabling generation must not erase a previously reviewed automatic marker.
+        if (sideSwitchEnabled && sideSwitchOutput != null) {
             sideSwitchOutput.candidates.forEach { candidate ->
                 val id = "switch-${candidate.id}"
                 val used = tracking.serveMarkers.any { it.id == id } ||
@@ -273,9 +264,9 @@ internal object ScoreReducer {
         return tracking.copy(serveMarkers = (tracking.serveMarkers + marker).sortedWith(serveOrder))
     }
 
-    fun addSideSwitch(tracking: ScoreTracking, timestampMs: Long): ScoreTracking {
+    fun addSideSwitch(tracking: ScoreTracking, timestampMs: Long, rallyId: String? = null): ScoreTracking {
         if (timestampMs < 0) return tracking
-        val marker = SideSwitchMarker(nextMarkerId("X", tracking), timestampMs)
+        val marker = SideSwitchMarker(nextMarkerId("X", tracking), timestampMs, rallyIds = listOfNotNull(rallyId))
         return tracking.copy(
             sideSwitchMarkers = (tracking.sideSwitchMarkers + marker).sortedWith(switchOrder),
         )
@@ -355,9 +346,7 @@ internal object ScoreOverlay {
     const val BORDER_COLOR = 0xff000000
     const val TEAM_1_COLOR = 0xffd9342b
     const val TEAM_2_COLOR = 0xff2367c9
-    const val TEAM_TEXT_COLOR = 0xffffffff
     const val SCORE_BACKGROUND_COLOR = 0xffffffff
-    const val SCORE_TEXT_COLOR = 0xff000000
     const val POINT_TEXT_COLOR = 0xffffffff
     const val POINT_TIMELINE_FADE_IN_MS = 250L
     const val POINT_TIMELINE_HOLD_MS = 2_000L

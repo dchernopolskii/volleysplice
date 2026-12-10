@@ -11,6 +11,16 @@
     "check": "tsc --noEmit",
     "test:youtube-ui": "node scripts/test-youtube-chapters-ui.mjs",
     "test:inference-ui": "node scripts/test-inference-progress-ui.mjs",
+    "test:app-export": "node scripts/test-app-export-ui.mjs",
+    "test:score-recovery": "node scripts/test-score-specialists.mjs && node scripts/test-score-specialist-runtime.mjs && node scripts/test-score-recovery-ui.mjs && node scripts/test-score-recovery-cancellation-ui.mjs",
+    "test:score-source-integration": "node --test scripts/test-score-source-integration-ui.mjs",
+    "test:review-persistence": "node --experimental-strip-types scripts/test-review-persistence.mjs && node scripts/test-review-persistence-ui.mjs && node scripts/test-explicit-split-ui.mjs",
+    "test:review-navigation": "node scripts/test-review-navigation-ui.mjs",
+    "test:rally-workspace": "node scripts/test-rally-workspace-ui.mjs",
+    "test:rallies-tutorial": "node scripts/test-rallies-tutorial-ui.mjs",
+    "test:side-switch-import": "node scripts/test-side-switch-import-ui.mjs",
+    "test:project-roundtrip": "node scripts/test-app-project-roundtrip-ui.mjs",
+    "test:reconnect-ui": "node scripts/test-app-reconnect-ui.mjs && node scripts/test-app-source-reuse-ui.mjs && node scripts/test-app-source-race-ui.mjs",
     "prebuild": "npm run prepare-assets",
     "build": "npm run check && vite build",
     "postbuild": "node scripts/verify-build.mjs",
@@ -33,9 +43,10 @@
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "6.0.5",
+    "fake-indexeddb": "^6.2.6",
     "jsdom": "^30.0.1",
     "typescript": "^7.0.2",
-    "vite": "8.2.1",
-    "wrangler": "4.142.0"
+    "vite": "8.3.5",
+    "wrangler": "4.151.3"
   }
 }

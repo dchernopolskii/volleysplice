@@ -360,24 +360,6 @@ struct ProcessingJobResult: Sendable {
     }
 }
 
-struct ProcessingQueueBar: View {
-    @ObservedObject var queue: ProcessingQueue
-    let onOpen: () -> Void
-    var body: some View {
-        if !queue.unfinishedJobs.isEmpty || queue.preparingInputCount > 0 {
-            Button(action: onOpen) {
-                HStack {
-                    Text("Queue \(queue.unfinishedJobs.count + queue.preparingInputCount)")
-                    Text(queue.preparingInputCount > 0 ? "Preparing job input" :
-                        queue.active?.detail ?? (queue.waitingForSystem ? "Waiting for iOS" : "Unfinished analysis and exports"))
-                        .font(.caption).lineLimit(3)
-                    Spacer(minLength: 0)
-                }.padding(.horizontal).frame(minHeight: 44).contentShape(Rectangle())
-            }.buttonStyle(.plain).accessibilityIdentifier("processingQueueBar")
-        }
-    }
-}
-
 struct ProcessingQueueSheet: View {
     @ObservedObject var queue: ProcessingQueue
     var onRelink: ((ProcessingJob) -> Void)? = nil

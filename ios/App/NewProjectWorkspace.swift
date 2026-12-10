@@ -14,13 +14,22 @@ enum SetupPalette {
 /// Android Brand.kt uses the transparent icon and text, never the white splash logo.
 struct VolleySpliceBrand: View {
     var compact = false
+    private static let bundledMark: UIImage? = Bundle.main.url(forResource: "BrandMark", withExtension: "png")
+        .flatMap { UIImage(contentsOfFile: $0.path) }
+    private var mark: Image {
+        if let image = Self.bundledMark {
+            return Image(uiImage: image)
+        }
+        return Image("BrandMark")
+    }
     var body: some View {
         HStack(spacing: 4) {
-            Image("BrandMark").resizable().scaledToFit().frame(width: compact ? 28 : 36, height: compact ? 28 : 36)
+            mark.resizable().scaledToFit().frame(width: compact ? 28 : 36, height: compact ? 28 : 36)
             if !compact {
                 (Text("volley").foregroundColor(Color(red: 5 / 255, green: 43 / 255, blue: 80 / 255)) +
                  Text("splice").foregroundColor(Color(red: 8 / 255, green: 117 / 255, blue: 245 / 255)))
-                    .font(.system(size: 20, weight: .black)).italic().tracking(-0.75).lineLimit(1)
+                    .font(.system(size: 20, weight: .black)).italic().tracking(-0.75).lineLimit(1).minimumScaleFactor(0.85)
+                    .layoutPriority(1)
             }
         }.accessibilityElement(children: .ignore).accessibilityLabel("VolleySplice")
     }
@@ -32,6 +41,7 @@ struct SavedProjectMenuItems: View {
     let names: [URL: String]
     let dates: [URL: Date]
     var models: [URL: RallyModel] = [:]
+    var statuses: [URL: String] = [:]
     let onNew: () -> Void
     let onSelect: (URL) -> Void
     var body: some View {
@@ -41,7 +51,7 @@ struct SavedProjectMenuItems: View {
         ForEach(projects, id: \.self) { url in
             Button { onSelect(url) } label: {
                 Text(names[url] ?? url.lastPathComponent)
-                Text([models[url]?.displayName, dates[url]?.formatted(date: .abbreviated, time: .shortened)]
+                Text([statuses[url] ?? "Ready to review", models[url]?.displayName, dates[url]?.formatted(date: .abbreviated, time: .shortened)]
                     .compactMap { $0 }.joined(separator: " \u{00B7} "))
             }.accessibilityIdentifier("project-\(url.lastPathComponent)")
         }
@@ -410,6 +420,9 @@ private struct SetupSettings: View {
         NavigationStack {
             Form {
                 Section { InterfaceScaleControl() }
+                #if DEBUG
+                PhoneTestControls()
+                #endif
                 Section {
                     Button("Manage storage") {
                         if model.flushProject() { showStorage = true }
@@ -430,6 +443,7 @@ private struct SetupSettings: View {
                     DisclosureGroup("Developer checks") {
                         Button("Check Android rotation fixtures") { dismiss(); model.mediaCheck() }.accessibilityIdentifier("mediaCheck")
                         Button("Check canonical inference") { dismiss(); model.golden() }.accessibilityIdentifier("goldenCheck")
+                        Button("Check paired serving models") { dismiss(); model.neuralServingCheck() }.accessibilityIdentifier("neuralServingCheck")
                         if model.source != nil { Button("Check native video export") { dismiss(); model.exportCheck() }.accessibilityIdentifier("videoExportCheck") }
                     }.accessibilityIdentifier("developerChecks").disabled(model.busy || model.queue.hasPendingWork)
                 }

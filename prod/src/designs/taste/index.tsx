@@ -1,24 +1,34 @@
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
   type ChangeEvent,
+  type Dispatch,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
+  type RefObject,
+  type SetStateAction,
 } from "react";
 
 import {
   materializeFinalCutIntervals,
+  resetProjectReview,
+  splitCutAt,
+  splitCutValidationMessage,
   rallySuppressionDecisionKey,
   PLAYBACK_RATES,
   type CutDraft,
   type EditableCut,
 } from "@/lib/cut-draft";
 import { isNeuralModelId } from "@/lib/on-device/rally-model";
+import { withModelScoreMarkers } from "@/lib/model-review-draft";
+import { InferenceProgressPanel } from "@/components/InferenceProgressPanel";
 import { GOOGLE_PLAY_URL } from "@/lib/android-app";
 import { timelinePercent } from "@/lib/edit-list";
 import {
+  addSideSwitchMarker,
   alignServeMarkersToRallyStarts,
   deriveScoreAt,
   removeServeMarker,
@@ -26,6 +36,7 @@ import {
   scoreTrackingOutsideExcludedRallies,
   scoreTrackingOutsideIgnoredIntervals,
   type ScoreTracking,
+  type SideSwitchMarker,
 } from "@/lib/score-tracking";
 import {
   buildYouTubeChapters,
@@ -34,14 +45,14 @@ import {
   youtubeChaptersText,
 } from "@/lib/youtube-chapters";
 import { ScoreOverlay } from "@/components/ScoreOverlay";
-import { RallyDeskGuidedTour } from "@/components/GuidedTour";
+import { RalliesGuidedTour, type RalliesTourDestination } from "@/components/RalliesGuidedTour";
 import {
   createModelFeedbackBundle,
   modelFeedbackBlob,
   modelFeedbackFilename,
 } from "@/lib/model-feedback";
 import { prepareScoreOverlay, scorePointTimelineSnapshot } from "@/lib/score-overlay";
-import { readScoreVisibilityPreference, saveScoreVisibilityPreference } from "@/lib/score-visibility-preference";
+import { saveScoreVisibilityPreference } from "@/lib/score-visibility-preference";
 import { ScoreVisibilitySelect } from "@/components/ScoreVisibilitySelect";
 import { runtimeAssetUrl } from "@/lib/runtime-assets";
 import { scrollElementIntoContainer } from "@/lib/scroll-container";
@@ -52,8 +63,10 @@ import { AppMenu } from "./AppMenu";
 import { cleanupDecisionsForRally, cleanupReviewDecisions, normalizeCleanupDecisions } from "./cleanup-decisions";
 import { editHistoryKey, moveHistory, readEditHistory, recordEdit, writeEditHistory } from "./edit-history";
 import { nextReviewItem, shortcutAction, type ReviewItem } from "./keyboard-shortcuts";
+import { RallyReviewWorkspace, type RalliesTourView } from "./RallyReviewWorkspace";
 
 import "./taste-designs.css";
+import "./rally-review.css";
 
 export type TasteDesignMeta = {
   slug: string;
@@ -95,7 +108,7 @@ type ExportKind = "video" | "chapters" | "feedback";
 type Side = "near" | "far";
 type MarkerSide = Side | "review";
 
-type Clip = {
+export type Clip = {
   id: string;
   label: string;
   start: number;
@@ -105,6 +118,7 @@ type Clip = {
   reviewed: boolean;
   origin: "model" | "manual";
   agreement?: EditableCut["agreement"];
+  editableGroupId?: string;
 };
 
 type DesignServeMarker = {
@@ -114,12 +128,6 @@ type DesignServeMarker = {
   ignorePreviousPoint: boolean;
   origin: "model" | "manual";
   rallyId?: string;
-};
-
-type DesignSideSwitchMarker = {
-  id: string;
-  timestamp: number;
-  origin: "model" | "manual";
 };
 
 type SuppressionDecision = "pending" | "kept" | "excluded";
@@ -180,6 +188,7 @@ function clipsFromReview(review: ReadyDesignReview): Clip[] {
     reviewed: reviewed.has(cut.id),
     origin: cut.origin === "manual" ? "manual" : "model",
     agreement: cut.agreement,
+    editableGroupId: cut.editableGroupId,
   }));
 }
 
@@ -288,7 +297,7 @@ function usePrototype(
   const [expectedSourceName, setExpectedSourceName] = useState(review.sourceName);
   const [needsSource, setNeedsSource] = useState(review.sourceNeedsReconnect);
   const [videoUrl, setVideoUrl] = useState<string | null>(review.videoUrl);
-  const [sourceStatus, setSourceStatus] = useState("Saved analysis and review edits loaded from the live app.");
+  const [sourceStatus, setSourceStatus] = useState(review.videoUrl ? "Video connected." : "Playback is paused until you reconnect the original video.");
   const [gameStart, setGameStart] = useState(review.gameStart);
   const [gameEnd, setGameEnd] = useState(review.gameEnd);
   const [windowError, setWindowError] = useState<string | null>(null);
@@ -310,8 +319,12 @@ function usePrototype(
   const initialPlayhead = firstClip?.start ?? review.gameStart;
   const [playhead, setPlayheadValue] = useState(initialPlayhead);
   const [seekRequest, setSeekRequest] = useState({ revision: 0, target: initialPlayhead });
-  const [playing, setPlaying] = useState(false);
-  const [playbackRate, setPlaybackRate] = useState<(typeof PLAYBACK_RATES)[number]>(review.draft.playbackRate);
+  const playbackAvailable = Boolean(videoUrl) && !needsSource;
+  const [playing, setPlayingState] = useState(false);
+  const setPlaying = useCallback<Dispatch<SetStateAction<boolean>>>((action) => {
+    setPlayingState(current => playbackAvailable && (typeof action === "function" ? action(current) : action));
+  }, [playbackAvailable]);
+  const [playbackRate, setPlaybackRate] = useState(review.draft.playbackRate);
   const [finalPreview, setFinalPreview] = useState(review.draft.cutPreviewEnabled);
   const [beforePadding, setBeforePadding] = useState(review.draft.beforePaddingSeconds);
   const [afterPadding, setAfterPadding] = useState(review.draft.afterPaddingSeconds);
@@ -319,10 +332,14 @@ function usePrototype(
   const [cleanup, setCleanup] = useState<CleanupStrength>(
     cleanupAvailable ? cleanupStrengthForPolicy(review.draft.selectedSuppressionPolicy) : "off",
   );
+  function selectCleanup(value: CleanupStrength) {
+    setCleanup(value);
+    if (value !== "off") setBaseDraft(current => ({ ...current, suppressionInitialBehavior: "disable-initially" }));
+  }
   const [reviewMessage, setReviewMessage] = useState(`${initialClips.filter((clip) => clip.included && !clip.reviewed && clipRequiresConfidenceReview(clip, review.draft.confidenceReviewThreshold)).length} clips remain to check in the current review.`);
   const [scoreEnabled, setScoreEnabled] = useState(review.draft.scoreTracking.enabled);
-  const [scoreOverlay, setScoreOverlay] = useState(review.draft.renderScoreOverlay);
-  const [fadeScoreOverlay, setFadeScoreOverlayState] = useState(() => readScoreVisibilityPreference(review.draft.fadeScoreOverlay));
+  const [previewScoreOverlay, setPreviewScoreOverlay] = useState(review.draft.renderScoreOverlay);
+  const [fadeScoreOverlay, setFadeScoreOverlayState] = useState(review.draft.fadeScoreOverlay);
   function setFadeScoreOverlay(fade: boolean) {
     setFadeScoreOverlayState(fade);
     saveScoreVisibilityPreference(fade);
@@ -336,7 +353,8 @@ function usePrototype(
     [savedScoreMarkers, clips],
   );
   const [removedModelMarkerIds, setRemovedModelMarkerIds] = useState(review.draft.scoreTracking.removedModelMarkerIds);
-  const [sideSwitchMarkers, setSideSwitchMarkers] = useState<DesignSideSwitchMarker[]>(review.draft.scoreTracking.sideSwitchMarkers);
+  const [sideSwitchMarkers, setSideSwitchMarkers] = useState<SideSwitchMarker[]>(review.draft.scoreTracking.sideSwitchMarkers);
+  const scoreOutputs = useRef({ servingSide: review.productAnalysis?.servingSide, sideSwitch: review.productAnalysis?.sideSwitch });
   const [selectedScoreMarkerId, setSelectedScoreMarkerId] = useState(
     review.draft.scoreTracking.serveMarkers.find((marker) => marker.side === "review")?.id ??
       review.draft.scoreTracking.serveMarkers[0]?.id ??
@@ -349,12 +367,13 @@ function usePrototype(
   const [localExportSpeed, setExportSpeed] = useState<number | null>(null);
   const [localExportEtaSeconds, setExportEtaSeconds] = useState<number | null>(null);
   const [localExportStatus, setExportStatus] = useState("Choose an output to preview with the current review data.");
-  const [includeScore, setIncludeScore] = useState(true);
+  const [renderScoreOnFinalVideo, setRenderScoreOnFinalVideo] = useState(review.draft.renderScoreOnFinalVideo);
   const [chapterScore, setChapterScore] = useState(true);
   const [chapterServer, setChapterServer] = useState(true);
   const [chapterCredit, setChapterCredit] = useState(true);
   const [projectName, setProjectName] = useState(review.projectName);
   const [storageMessage, setStorageMessage] = useState("Live review data loaded");
+  const [draftSaveFailed, setDraftSaveFailed] = useState(false);
   const videoElementRef = useRef<HTMLVideoElement>(null);
   const videoExportJob = review.exportJob;
   const exportProgress =
@@ -412,7 +431,8 @@ function usePrototype(
       pendingIgnoreStart: excludedStart,
       cutPreviewEnabled: finalPreview,
       playbackRate,
-      renderScoreOverlay: scoreOverlay,
+      renderScoreOverlay: previewScoreOverlay,
+      renderScoreOnFinalVideo,
       fadeScoreOverlay,
       selectedSuppressionPolicy: cleanupAvailable ? suppressionPolicyForCleanup(cleanup) : "none",
       suppressionDecisionOverrides,
@@ -441,6 +461,7 @@ function usePrototype(
           included: clip.included,
           origin: clip.origin === "manual" ? "manual" : "cached-label",
           ...(clip.agreement ? { agreement: clip.agreement } : {}),
+          ...(clip.editableGroupId ? { editableGroupId: clip.editableGroupId } : {}),
         };
       }),
       ignoredIntervals: excludedRanges.map((interval) => ({
@@ -497,7 +518,8 @@ function usePrototype(
     baseDraft,
     scoreEnabled,
     scoreMarkers,
-    scoreOverlay,
+    previewScoreOverlay,
+    renderScoreOnFinalVideo,
     fadeScoreOverlay,
     sideSwitchMarkers,
     removedModelMarkerIds,
@@ -508,7 +530,10 @@ function usePrototype(
 
   const [initialHistory] = useState(() => {
     let raw: string | null = null;
-    try { raw = window.localStorage.getItem(editHistoryKey(review.projectId)); } catch { /* Keep history in memory. */ }
+    try {
+      raw = window.localStorage.getItem(editHistoryKey(review.projectId, review.projectInstanceId));
+      if (!raw && review.legacyDraftStorage) raw = window.localStorage.getItem(editHistoryKey(review.projectId));
+    } catch { /* Keep history in memory. */ }
     return readEditHistory(raw, workingDraft, review.draftSeed,
       (draft) => normalizeCleanupDecisions(draft, cleanupSuggestions));
   });
@@ -517,7 +542,7 @@ function usePrototype(
 
   function persistHistory() {
     let saved = false;
-    try { saved = writeEditHistory(window.localStorage, editHistoryKey(review.projectId), historyRef.current); } catch { /* Storage may be disabled. */ }
+    try { saved = writeEditHistory(window.localStorage, editHistoryKey(review.projectId, review.projectInstanceId), historyRef.current); } catch { /* Storage may be disabled. */ }
     setHistoryStorageFailed(!saved);
   }
 
@@ -531,6 +556,9 @@ function usePrototype(
 
   function applyReviewDraft(draft: CutDraft) {
     setBaseDraft(draft);
+    setFinalPreview(draft.cutPreviewEnabled);
+    setPlaybackRate(draft.playbackRate);
+    setFadeScoreOverlay(draft.fadeScoreOverlay);
     setClips(clipsFromReview({ ...review, draft }));
     setExcludedRanges(excludedFromReview({ ...review, draft }));
     setManualStart(draft.pendingManualStart);
@@ -540,7 +568,9 @@ function usePrototype(
     setJoinGap(draft.joinGapSeconds);
     setCleanup(cleanupAvailable ? cleanupStrengthForPolicy(draft.selectedSuppressionPolicy) : "off");
     setScoreEnabled(draft.scoreTracking.enabled);
-    setScoreOverlay(draft.renderScoreOverlay);
+    setPreviewScoreOverlay(draft.renderScoreOverlay);
+    setRenderScoreOnFinalVideo(draft.renderScoreOnFinalVideo);
+    setFadeScoreOverlay(draft.fadeScoreOverlay);
     setTeamOne(draft.scoreTracking.team1Name);
     setTeamTwo(draft.scoreTracking.team2Name);
     setScoreMarkers(draft.scoreTracking.serveMarkers);
@@ -548,6 +578,19 @@ function usePrototype(
     setRemovedModelMarkerIds(draft.scoreTracking.removedModelMarkerIds);
     setSuppressionDecisions(cleanupAvailable ? cleanupReviewDecisions(draft, review.cleanupSuggestions) : {});
   }
+
+  // Merge only new model evidence into the current edits. Never remount or
+  // restore an old draft when a retry finishes while the user is reviewing.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only new model outputs trigger a merge; the current render supplies the latest working draft.
+  useEffect(() => {
+    const servingSide = review.productAnalysis?.servingSide;
+    const sideSwitch = review.productAnalysis?.sideSwitch;
+    if (servingSide === scoreOutputs.current.servingSide && sideSwitch === scoreOutputs.current.sideSwitch) return;
+    scoreOutputs.current = { servingSide, sideSwitch };
+    const next = withModelScoreMarkers(workingDraft, { servingSide, sideSwitch, sideSwitchEnabled: review.sideSwitchEnabled });
+    setScoreMarkers(next.scoreTracking.serveMarkers);
+    setSideSwitchMarkers(next.scoreTracking.sideSwitchMarkers);
+  }, [review.productAnalysis?.servingSide, review.productAnalysis?.sideSwitch]);
 
   function restoreHistory(direction: "undo" | "redo") {
     const current = recordEdit(historyRef.current, workingDraft);
@@ -558,13 +601,13 @@ function usePrototype(
     }
     historyRef.current = next;
     const draft = next.present;
-    applyReviewDraft(draft);
+    applyReviewDraft({ ...draft, playbackRate, cutPreviewEnabled: finalPreview });
     setReviewMessage(direction === "undo" ? "Last edit undone." : "Edit restored.");
     persistHistory();
   }
 
   function resetProjectChanges() {
-    applyReviewDraft(review.modelDraft);
+    applyReviewDraft(resetProjectReview(review.modelDraft, workingDraft));
     setPlaying(false);
     setFinalPreview(review.modelDraft.cutPreviewEnabled);
     setPlaybackRate(review.modelDraft.playbackRate);
@@ -580,9 +623,35 @@ function usePrototype(
   }
 
   useEffect(() => {
-    review.saveDraft(workingDraft);
-    setStorageMessage("Saved to the live review on this device");
-  }, [review, workingDraft]);
+    let canceled = false;
+    setStorageMessage("Saving edits…");
+    const failed = () => {
+      if (canceled) return;
+      setDraftSaveFailed(true);
+      setStorageMessage("Edits are not saved. Export a project backup before closing this tab.");
+    };
+    try {
+      const pending = review.saveDraft(workingDraft);
+      void Promise.resolve(pending).then((result) => {
+        if (canceled) return;
+        setDraftSaveFailed(result?.saved === false);
+        setStorageMessage(result?.message ?? "Saved on this device");
+      }).catch(failed);
+    } catch {
+      failed();
+    }
+    return () => { canceled = true; };
+  }, [review.saveDraft, workingDraft]);
+
+  useEffect(() => {
+    if (!draftSaveFailed) return;
+    const warnBeforeClosing = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warnBeforeClosing);
+    return () => window.removeEventListener("beforeunload", warnBeforeClosing);
+  }, [draftSaveFailed]);
 
   useEffect(() => {
     setNeedsSource(review.sourceNeedsReconnect);
@@ -598,34 +667,16 @@ function usePrototype(
   }, [analysisProgress]);
 
   useEffect(() => {
-    if (!playing || videoUrl) return;
-    const timer = window.setInterval(() => {
-      setPlayheadValue((current) => {
-        if (!finalPreview) return current >= gameEnd ? gameStart : current + 1;
-        const ranges = clips
-          .filter((clip) => clip.included)
-          .map((clip) => ({
-            start: Math.max(gameStart, clip.start - beforePadding),
-            end: Math.min(gameEnd, clip.end + afterPadding),
-          }))
-          .sort((left, right) => left.start - right.start);
-        if (ranges.length === 0) return gameStart;
-        const next = current + 1;
-        const excluded = excludedRanges.find((range) => next >= range.start && next < range.end);
-        if (excluded) return excluded.end;
-        const active = ranges.find((range) => current >= range.start && current < range.end);
-        if (active && next <= active.end) return next;
-        return ranges.find((range) => range.start > current)?.start ?? ranges[0].start;
-      });
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [afterPadding, beforePadding, clips, excludedRanges, finalPreview, gameEnd, gameStart, playing, videoUrl]);
+    if (playbackAvailable) return;
+    setPlayingState(false);
+    videoElementRef.current?.pause();
+  }, [playbackAvailable]);
 
   useEffect(() => {
     setExportProgress(0);
     setExportSpeed(null);
     setExportEtaSeconds(null);
-  }, [exportKind, includeScore, workingDraft]);
+  }, [exportKind, renderScoreOnFinalVideo, workingDraft]);
 
   const included = clips.filter((clip) => clip.included);
   const finalMaterialization = useMemo(
@@ -716,7 +767,7 @@ function usePrototype(
   const scoreOverlayOptions = useMemo(
     () => ({
       scoreTracking: workingDraft.scoreTracking,
-      renderPointTimeline: true,
+      renderPointTimeline: workingDraft.renderScoreTimeline,
       fadeScoreOverlay,
       excludedRallyIds: [...excludedRallyIds],
       ignoredIntervals: workingDraft.ignoredIntervals,
@@ -941,6 +992,12 @@ function usePrototype(
     setSelectedId(id);
     setPlayhead(target);
     setOpenedClipId(id);
+    if (!followPlayhead) {
+      const marker = activeScoreMarkers.find(marker => marker.rallyId === id)
+        ?? activeScoreMarkers.find(marker => !marker.rallyId && marker.timestamp >= clip.start && marker.timestamp <= clip.end);
+      setSelectedScoreMarkerId(marker?.id ?? "");
+      setSelectedSideSwitchId("");
+    }
     setReviewMessage(`${clip.id} opened at its ${formatTime(target)} padded start.`);
   }
 
@@ -973,15 +1030,20 @@ function usePrototype(
       setReviewMessage("Move the playhead inside the selected clip before splitting it.");
       return;
     }
-    const used = new Set(clips.map((clip) => clip.id));
-    let leftId = `${selected.id}A`;
-    let rightId = `${selected.id}B`;
-    while (used.has(leftId) || used.has(rightId)) {
-      leftId += "A";
-      rightId += "B";
+    const validationMessage = splitCutValidationMessage(workingDraft, selected.id);
+    if (validationMessage) {
+      setReviewMessage(validationMessage);
+      return;
     }
-    const left: Clip = { ...selected, id: leftId, end: playhead, label: `${selected.label}, first part`, reviewed: true };
-    const right: Clip = { ...selected, id: rightId, start: playhead, label: `${selected.label}, second part`, reviewed: true };
+    const split = splitCutAt(workingDraft, selected.id, playhead, gameStart, gameEnd);
+    if (!split) return;
+    const leftRange = split.draft.cuts.find((cut) => cut.id === selected.id)!;
+    const leftId = leftRange.id;
+    const rightId = split.newCut.id;
+    const left: Clip = { ...selected, id: leftId, end: playhead, editableGroupId: leftRange.editableGroupId,
+      label: `${selected.label}, first part`, reviewed: true };
+    const right: Clip = { ...selected, id: rightId, start: playhead, editableGroupId: split.newCut.editableGroupId,
+      label: `${selected.label}, second part`, reviewed: true };
     setClips((current) => current.flatMap((clip) => clip.id === selected.id ? [left, right] : [clip]));
     const suppression = suppressionDecisions[selected.id];
     if (suppression) {
@@ -1081,7 +1143,10 @@ function usePrototype(
     const nextId = pendingIds[(currentIndex + 1) % pendingIds.length];
     setFinalPreview(false);
     selectClip(nextId);
-    setReviewMessage(`${nextId} was excluded by automatic cleanup. Watch it, then keep it or confirm the exclusion.`);
+    const disposition = effectiveKeptIds.has(nextId)
+      ? "has footage retained in the final cut"
+      : "is currently excluded from the final cut";
+    setReviewMessage(`${nextId} is flagged for automatic cleanup review and ${disposition}. Watch it, then choose Keep or Remove.`);
   }
 
   function applySuppressionToSimilar() {
@@ -1152,6 +1217,11 @@ function usePrototype(
     if (!marker) return;
     setSelectedScoreMarkerId(id);
     setSelectedSideSwitchId("");
+    if (!followPlayhead) {
+      const clip = clips.find(clip => clip.id === marker.rallyId)
+        ?? clips.find(clip => marker.timestamp >= clip.start && marker.timestamp <= clip.end);
+      if (clip) setSelectedId(clip.id);
+    }
     setPlayhead(marker.timestamp);
     setScoreMessage(`Serve ${marker.id} selected at ${formatPreciseTime(marker.timestamp)}.`);
   }
@@ -1178,6 +1248,31 @@ function usePrototype(
     setScoreMessage(`Serve marker added at ${formatTime(playhead)} on the ${servingSide} court. The previous rally was recalculated.`);
   }
 
+  function setRallyServe(clipId: string, side: Side | null, markerId?: string) {
+    const clip = clips.find(clip => clip.id === clipId);
+    if (!clip || !scoreEnabled) return;
+    const marker = markerId ? scoreMarkers.find(marker => marker.id === markerId)
+      : scoreMarkers.find(marker => marker.rallyId === clipId || (!marker.rallyId && marker.timestamp >= clip.start && marker.timestamp <= clip.end));
+    if (side === null) {
+      if (!marker) return;
+      removeServeById(marker.id);
+    } else if (marker) updateScoreMarkerSide(marker.id, side);
+    else {
+      let sequence = 1;
+      while (scoreMarkers.some(marker => marker.id === `manual-serve-${sequence}`)) sequence++;
+      const id = `manual-serve-${sequence}`;
+      setScoreMarkers(current => [...current, { id, timestamp: clip.start, side, ignorePreviousPoint: false, origin: "manual", rallyId: clipId }]);
+      setSelectedScoreMarkerId(id);
+    }
+  }
+
+  function removeServeById(id: string) {
+    const next = removeServeMarker(workingDraft.scoreTracking, id);
+    setScoreMarkers(next.serveMarkers);
+    setRemovedModelMarkerIds(next.removedModelMarkerIds);
+    setSelectedScoreMarkerId("");
+  }
+
   function addSideSwitchAtPlayhead() {
     let sequence = 1;
     while (sideSwitchMarkers.some((marker) => marker.id === `manual-switch-${sequence}`)) sequence += 1;
@@ -1186,6 +1281,27 @@ function usePrototype(
     setSelectedSideSwitchId(id);
     setSelectedScoreMarkerId("");
     setScoreMessage(`Team side switch added at ${formatTime(playhead)}. Later serve markers were remapped to teams.`);
+  }
+
+  function addSideSwitchBeforeRally(timestamp: number, rallyId: string) {
+    setSideSwitchMarkers((current) => {
+      if (current.some((marker) => marker.timestamp === timestamp ||
+        (marker.origin === "manual" && marker.rallyIds?.includes(rallyId)))) return current;
+      return addSideSwitchMarker({ ...workingDraft.scoreTracking, sideSwitchMarkers: current }, timestamp, { rallyIds: [rallyId] }).sideSwitchMarkers;
+    });
+    setReviewMessage(`Team side switch added at ${formatPreciseTime(timestamp)}.`);
+  }
+
+  function removeSideSwitchById(id: string) {
+    const marker = sideSwitchMarkers.find((candidate) => candidate.id === id);
+    if (!marker) return;
+    const next = removeSideSwitchMarker(workingDraft.scoreTracking, id);
+    setSideSwitchMarkers(next.sideSwitchMarkers);
+    setRemovedModelMarkerIds(next.removedModelMarkerIds);
+    setSelectedSideSwitchId("");
+    const message = `Side switch at ${formatTime(marker.timestamp)} removed.`;
+    setScoreMessage(message);
+    setReviewMessage(message);
   }
 
   function removeLastScoreMarker() {
@@ -1225,13 +1341,7 @@ function usePrototype(
       setScoreMessage(`Serve at ${formatTime(selectedScoreMarker.timestamp)} removed.`);
       return;
     }
-    if (selectedSideSwitch) {
-      const next = removeSideSwitchMarker(workingDraft.scoreTracking, selectedSideSwitch.id);
-      setSideSwitchMarkers(next.sideSwitchMarkers);
-      setRemovedModelMarkerIds(next.removedModelMarkerIds);
-      setSelectedSideSwitchId("");
-      setScoreMessage(`Side switch at ${formatTime(selectedSideSwitch.timestamp)} removed.`);
-    }
+    if (selectedSideSwitch) removeSideSwitchById(selectedSideSwitch.id);
   }
 
   function downloadChapters() {
@@ -1301,30 +1411,35 @@ function usePrototype(
         setExportStatus("This project cannot be saved in the current session.");
         return;
       }
-      const bundle = createModelFeedbackBundle(
-        review.productAnalysis,
-        workingDraft,
-        finalIntervals,
-      );
-      downloadBlob(
-        modelFeedbackBlob(bundle),
-        modelFeedbackFilename(review.sourceName),
-      );
-      setExportProgress(100);
-      setExportStatus("The current VolleySplice project was downloaded.");
+      try {
+        const bundle = createModelFeedbackBundle(
+          review.productAnalysis,
+          workingDraft,
+          finalIntervals,
+        );
+        downloadBlob(
+          modelFeedbackBlob(bundle),
+          modelFeedbackFilename(review.sourceName),
+        );
+        setExportProgress(100);
+        setExportStatus("The current VolleySplice project was downloaded.");
+      } catch (cause) {
+        setExportStatus(`Could not save the project: ${cause instanceof Error ? cause.message : String(cause)}. Your edits and imported preferences have been kept.`);
+      }
       return;
     }
     if (!review.sourceFile || finalIntervals.length === 0) return;
     if (exportBusy) return;
     review.queueVideoExport({
       intervals: finalIntervals,
-      scoreOverlay: scoreEnabled && includeScore
+      scoreOverlay: scoreEnabled && renderScoreOnFinalVideo
         ? scoreOverlayOptions
         : undefined,
     });
   }
 
   return {
+    scoreRecovery: review.scoreRecovery,
     stage, setStage, dark, setDark, helpOpen, setHelpOpen,
     fileName, expectedSourceName, needsSource, sourceStatus, gameStart, gameEnd,
     videoUrl,
@@ -1337,12 +1452,12 @@ function usePrototype(
     suppressionDecisions, suppressionPending, suppressionReviewIds,
     playhead, setPlayhead, trackPlayhead: setPlayheadValue, videoElementRef,
     seekRequest: seekRequest.revision, seekTarget: seekRequest.target,
-    playing, setPlaying, finalPreview, setFinalPreview,
+    playing, setPlaying, playbackAvailable, finalPreview, setFinalPreview,
     playbackRate, setPlaybackRate,
     beforePadding, setBeforePadding,
-    afterPadding, setAfterPadding, joinGap, setJoinGap, cleanup, setCleanup, cleanupAvailable, cleanupUnavailableReason,
+    afterPadding, setAfterPadding, joinGap, setJoinGap, cleanup, setCleanup: selectCleanup, cleanupAvailable, cleanupUnavailableReason,
     restoreHistory, historyStorageFailed, resetProjectChanges,
-    reviewMessage, scoreEnabled, setScoreEnabled, scoreOverlay, setScoreOverlay,
+    reviewMessage, scoreEnabled, setScoreEnabled, previewScoreOverlay, setPreviewScoreOverlay,
     fadeScoreOverlay, setFadeScoreOverlay,
     teamOne, setTeamOne, teamTwo, setTeamTwo, scoreOne: derivedScore.team1Score,
     scoreTwo: derivedScore.team2Score, servingTeam: derivedScore.servingTeamId,
@@ -1354,14 +1469,14 @@ function usePrototype(
     activeScoreTracking,
     scoreMessage, exportKind, setExportKind, exportProgress,
     setExportProgress, exportSpeed, exportEtaSeconds, exportStatus,
-    exportBusy, showExportProgress, includeScore, setIncludeScore, chapterScore,
+    exportBusy, showExportProgress, renderScoreOnFinalVideo, setRenderScoreOnFinalVideo, chapterScore,
     setChapterScore, chapterServer, setChapterServer, chapters, chapterText,
     chapterCredit, setChapterCredit,
     finalIntervals, workingDraft, effectiveKeptIds, reviewClipIds,
     clipReviewTaskIds, preparedScoreOverlay,
     currentPlayingClipId: currentPlayingCut?.id ?? null,
     currentServeMarkerId: currentServeMarker?.id ?? null,
-    cleanupSuggestions, projectName, storageMessage,
+    cleanupSuggestions, projectName, storageMessage, draftSaveFailed,
     projects: review.projects, selectedProjectId: review.projectId,
     workActivity: review.workActivity,
     selectProject: review.selectProject,
@@ -1375,13 +1490,13 @@ function usePrototype(
     reviewNextSuppression, applySuppressionToSimilar,
     chooseServingSide, updateScoreMarkerSide, setScoreMarkerReplay,
     selectScoreMarker, selectSideSwitch,
-    addServeAtPlayhead, addSideSwitchAtPlayhead,
+    addServeAtPlayhead, addSideSwitchAtPlayhead, addSideSwitchBeforeRally, removeSideSwitchById, setRallyServe, removeServeById,
     removeLastScoreMarker, toggleLastPointReplay, removeSelectedEvent,
     downloadChapters, copyChapters, prepareExport,
   };
 }
 
-type Prototype = ReturnType<typeof usePrototype>;
+export type Prototype = ReturnType<typeof usePrototype>;
 
 function Brand({ compact = false, logo = false }: { compact?: boolean; logo?: boolean }) {
   return (
@@ -1576,6 +1691,33 @@ function ReconnectNotice({ state }: { state: Prototype }) {
   );
 }
 
+function ScoreRecoveryNotice({ state }: { state: Prototype }) {
+  const recovery = state.scoreRecovery;
+  if (!recovery) return null;
+  const pending = (["servingSide", "sideSwitch"] as const).filter((key) =>
+    recovery.stages[key].status !== "complete" && recovery.stages[key].status !== "disabled",
+  );
+  if (!pending.length) return null;
+  const busy = recovery.status !== "idle";
+  const canRetry = pending.some((key) => recovery.stages[key].status === "missing" || recovery.stages[key].status === "failed");
+  const failed = pending.some((key) => recovery.stages[key].status === "failed");
+  return (
+    <aside className="td-reconnect rd-score-recovery" aria-label="Score prediction recovery" aria-busy={busy}>
+      <div>
+        <strong>Score predictions are incomplete</strong>
+        <span role={failed && !busy ? "alert" : "status"} aria-live="polite">
+          {busy ? recovery.detail : pending.map((key) => `${key === "servingSide" ? "Serve sides" : "Side switches"}: ${recovery.stages[key].message}`).join(" ")}
+        </span>
+        <small>Your rally and score edits stay saved. Only missing predictions are generated.</small>
+        {busy && recovery.steps && recovery.steps.length > 0 && <InferenceProgressPanel steps={recovery.steps} />}
+      </div>
+      {busy ? <button className="td-secondary-button" type="button" disabled={recovery.status === "cancelling"} onClick={recovery.cancel}>Cancel score markers</button>
+        : canRetry && recovery.retry ? <button className="td-secondary-button" type="button" onClick={recovery.retry} disabled={state.needsSource}>{state.needsSource ? "Reconnect source for score markers" : "Generate missing score markers"}</button>
+        : canRetry ? <small>Open the live app to generate missing score markers.</small> : null}
+    </aside>
+  );
+}
+
 function SourceSetup({ state, intro }: { state: Prototype; intro?: ReactNode }) {
   return (
     <section className="td-source-panel" aria-labelledby="td-source-title">
@@ -1696,13 +1838,18 @@ function VideoStage({
   minimal = false,
   desk = false,
   resizeControl,
+  rally = false,
+  playbackRange,
 }: {
   state: Prototype;
   minimal?: boolean;
   desk?: boolean;
   resizeControl?: ReactNode;
+  rally?: boolean;
+  playbackRange?: { start: number; end: number };
 }) {
   const videoRef = state.videoElementRef;
+  const reconnectInput = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -1722,14 +1869,21 @@ function VideoStage({
     const video = videoRef.current;
     if (!video || !state.videoUrl) return;
     if (state.playing) {
+      if (playbackRange && (video.currentTime < playbackRange.start || video.currentTime >= playbackRange.end - .04)) video.currentTime = playbackRange.start;
       void video.play().catch(() => state.setPlaying(false));
     } else {
       video.pause();
     }
-  }, [state.playing, state.setPlaying, state.videoUrl]);
+  }, [state.playing, state.setPlaying, state.videoUrl, playbackRange?.start, playbackRange?.end]);
 
   function updateFromVideo(video: HTMLVideoElement) {
     let next = video.currentTime;
+    if (playbackRange && next >= playbackRange.end) {
+      video.pause();
+      next = playbackRange.end;
+      video.currentTime = next;
+      state.setPlaying(false);
+    }
     if (state.finalPreview) {
       const ranges = state.finalIntervals;
       if (!ranges.some((range) => range.start <= next && next < range.end)) {
@@ -1741,12 +1895,12 @@ function VideoStage({
   }
 
   return (
-    <section className={`td-video ${minimal ? "is-minimal" : ""} ${desk ? "is-rally-desk" : ""}`} data-tour={desk ? "rd-video" : undefined} aria-label="Current volleyball video review">
-      <div className="td-video-picture" data-video={state.videoUrl ? true : undefined}>
-        {state.videoUrl ? (
+    <section className={`td-video ${minimal ? "is-minimal" : ""} ${desk ? "is-rally-desk" : ""} ${rally ? "is-rally-review" : ""}`} data-tour={desk ? "rd-video" : undefined} aria-label="Current volleyball video review">
+      <div className="td-video-picture" data-video={state.playbackAvailable || undefined} data-disconnected={!state.playbackAvailable || undefined}>
+        {state.playbackAvailable ? (
           <video
             ref={videoRef}
-            src={state.videoUrl}
+            src={state.videoUrl ?? undefined}
             playsInline
             preload="metadata"
             aria-label={`${state.fileName} review video`}
@@ -1764,12 +1918,17 @@ function VideoStage({
             onClick={() => state.setPlaying(!state.playing)}
           />
         ) : (
-          <>
-            <div className="td-court" aria-hidden="true"><i /><i /><i /></div>
-            <p>{state.fileName}</p>
-          </>
+          <section className="td-video-reconnect" data-tour="rw-reconnect" aria-labelledby="td-video-reconnect-title">
+            <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M3 9h18M3 15h18M7 5v14M17 5v14" /></svg>
+            <h2 id="td-video-reconnect-title">Reconnect your video</h2>
+            <p>Your project and edits are saved. Choose the original video to watch your clips.</p>
+            <strong className="td-video-reconnect-filename">{state.expectedSourceName}</strong>
+            <button type="button" onClick={() => reconnectInput.current?.click()}>Reconnect video</button>
+            <input ref={reconnectInput} type="file" accept="video/*,.mkv,.webm,.mov,.mp4,.m4v" aria-label="Original video to reconnect" hidden onChange={state.chooseVideo} />
+            <p className="td-video-reconnect-status" role="status">{state.sourceStatus}</p>
+          </section>
         )}
-        {state.scoreEnabled && state.scoreOverlay && (
+        {state.playbackAvailable && state.scoreEnabled && state.previewScoreOverlay && (
           <ScoreOverlay
             prepared={state.preparedScoreOverlay}
             timestamp={state.playhead}
@@ -1778,13 +1937,23 @@ function VideoStage({
             className="td-production-score-overlay"
           />
         )}
-        <output>{formatTime(state.playhead)}</output>
+        {state.playbackAvailable && <output>{formatTime(state.playhead)}</output>}
       </div>
-      <div className={desk ? "rd-player-controls" : undefined}>
+      {rally ? <div className="rw-transport">
+        <button type="button" className="rw-play" disabled={!state.playbackAvailable} title={state.playbackAvailable ? "Space" : "Reconnect your video to play"} aria-label={state.playing ? "Pause" : "Play"} aria-keyshortcuts="Space" onClick={() => {
+          if (!state.playing && playbackRange && (state.playhead < playbackRange.start || state.playhead >= playbackRange.end - .04)) state.setPlayhead(playbackRange.start);
+          state.setPlaying(!state.playing);
+        }}><span aria-hidden="true">{state.playing ? "Ⅱ" : "▶"}</span></button>
+        <output>{formatPreciseTime(state.playhead)}</output>
+        <span>{playbackRange ? `${(playbackRange.end - playbackRange.start).toFixed(1)} s` : `${formatTime(state.gameEnd - state.gameStart)} source`}</span>
+        <select aria-label="Playback speed" disabled={!state.playbackAvailable} value={state.playbackRate} onChange={event => state.setPlaybackRate(Number(event.currentTarget.value))}>
+          {[...new Set<number>([...PLAYBACK_RATES, state.playbackRate])].sort((a, b) => a - b).map(rate => <option key={rate} value={rate}>{rate}×</option>)}
+        </select>
+      </div> : <div className={desk ? "rd-player-controls" : undefined}>
         <div className="td-transport">
           <div className="td-playback-buttons">
             <button type="button" onClick={() => state.setPlayhead(Math.max(state.gameStart, state.playhead - 1))}>Back 1s</button>
-            <button className="td-play" type="button" onClick={() => state.setPlaying(!state.playing)} aria-pressed={state.playing}>{state.playing ? "Pause" : "Play"}</button>
+            <button className="td-play" type="button" disabled={!state.playbackAvailable} title={state.playbackAvailable ? "Space" : "Reconnect your video to play"} onClick={() => state.setPlaying(!state.playing)} aria-pressed={state.playing}>{state.playing ? "Pause" : "Play"}</button>
             <button type="button" onClick={() => state.setPlayhead(Math.min(state.gameEnd, state.playhead + 1))}>Ahead 1s</button>
             <label className="td-playhead-control">
               <span>Playhead</span>
@@ -1798,21 +1967,22 @@ function VideoStage({
                   <span>Speed</span>
                   <select
                     aria-label="Playback speed"
+                    disabled={!state.playbackAvailable}
                     value={state.playbackRate}
-                    onChange={(event) => state.setPlaybackRate(Number(event.currentTarget.value) as (typeof PLAYBACK_RATES)[number])}
+                    onChange={(event) => state.setPlaybackRate(Number(event.currentTarget.value))}
                   >
-                    {PLAYBACK_RATES.map((rate) => <option key={rate} value={rate}>{rate}×</option>)}
+                    {[...new Set<number>([...PLAYBACK_RATES, state.playbackRate])].sort((a, b) => a - b).map((rate) => <option key={rate} value={rate}>{rate}×</option>)}
                   </select>
                 </label>
                 <div className="td-transport-toggles">
                   <label>
                     <input
                       type="checkbox"
-                      checked={state.scoreEnabled && state.scoreOverlay}
+                      checked={state.scoreEnabled && state.previewScoreOverlay}
                       disabled={!state.scoreEnabled}
-                      onChange={(event) => state.setScoreOverlay(event.currentTarget.checked)}
+                      onChange={(event) => state.setPreviewScoreOverlay(event.currentTarget.checked)}
                     />
-                    <span>Add score to video</span>
+                    <span>Preview score on video</span>
                   </label>
                   <label>
                     <input type="checkbox" checked={state.finalPreview} onChange={(event) => state.setFinalPreview(event.currentTarget.checked)} />
@@ -1824,8 +1994,8 @@ function VideoStage({
           </div>
         </div>
         {resizeControl}
-      </div>
-      {!desk && (
+      </div>}
+      {!desk && !rally && (
         <label className="td-final-preview">
           <input type="checkbox" checked={state.finalPreview} onChange={(event) => state.setFinalPreview(event.currentTarget.checked)} />
           <span><strong>Play final cut only</strong><small>{state.finalPreview ? "Removed and excluded footage is skipped." : "Playing the continuous source window."}</small></span>
@@ -2100,7 +2270,7 @@ function ScorePanel({ state, compact = false }: { state: Prototype; compact?: bo
           )}
           <button className="td-replay-button" type="button" onClick={state.toggleLastPointReplay}>Toggle replay for previous rally</button>
           <p className="td-status-message" aria-live="polite">{state.scoreMessage}</p>
-          <label className="td-check-row"><input type="checkbox" checked={state.scoreOverlay} onChange={(event) => state.setScoreOverlay(event.currentTarget.checked)} /><span><strong>Preview score on video</strong><small>The same scoreboard can be burned into the final MP4.</small></span></label>
+          <label className="td-check-row"><input type="checkbox" checked={state.previewScoreOverlay} onChange={(event) => state.setPreviewScoreOverlay(event.currentTarget.checked)} /><span><strong>Preview score on video</strong><small>The same scoreboard can be burned into the final MP4.</small></span></label>
         </>
       )}
     </section>
@@ -2123,7 +2293,7 @@ function ReviewSummary({
         <nav className="td-review-shortcuts" aria-label="Items needing review">
           {state.scoreEnabled && <button type="button" disabled={state.serveReview === 0} onClick={state.openServeReview}><strong>{state.serveReview}</strong><span>Review serves</span></button>}
           <button type="button" disabled={clipReviewCount === 0} onClick={state.openClipReview}><strong>{clipReviewCount}</strong><span>Review clips</span></button>
-          {state.cleanupAvailable && <button type="button" disabled={state.suppressionPending === 0} onClick={state.reviewNextSuppression}><strong>{state.suppressionPending}</strong><span>Review cleaned up</span></button>}
+          {state.cleanupAvailable && <button type="button" disabled={state.suppressionPending === 0} onClick={state.reviewNextSuppression}><strong>{state.suppressionPending}</strong><span>Review cleanup flags</span></button>}
         </nav>
       )}
       <div><strong>{state.included.length}</strong><span>clips included</span></div>
@@ -2176,16 +2346,17 @@ function ExportWorkspace({ state, compact = false }: { state: Prototype; compact
             <ul>
               <li data-ready={!state.needsSource || undefined}><strong>Source video</strong><span>{state.needsSource ? "Reconnect for playback and MP4" : "Connected locally"}</span></li>
               <li data-ready={state.remaining === 0 || undefined}><strong>Suggested clips</strong><span>{state.remaining === 0 ? "All included clips checked" : `${state.remaining} still need review`}</span></li>
-              <li data-ready={!state.scoreEnabled || state.serveReview === 0 || undefined}><strong>Score markers</strong><span>{!state.scoreEnabled ? "Score tracking is off" : state.serveReview === 0 ? "All serve sides checked" : `${state.serveReview} serve sides need review`}</span></li>
-              {state.cleanupAvailable && <li data-ready={state.suppressionPending === 0 || undefined}><strong>Automatic cleanup</strong><span>{state.suppressionPending === 0 ? "Every suggestion reviewed" : `${state.suppressionPending} excluded suggestion needs review`}</span></li>}
+              <li data-ready={!state.scoreEnabled || (state.scoreRecovery?.stages.servingSide.status === "complete" && state.serveReview === 0) || undefined}><strong>Score markers</strong><span>{!state.scoreEnabled ? "Score tracking is off" : state.scoreRecovery?.stages.servingSide.status !== "complete" ? "Serve predictions are incomplete" : state.scoreMarkers.length === 0 ? "Serve check complete; no serve markers found" : state.serveReview === 0 ? "All serve sides checked" : `${state.serveReview} serve sides need review`}</span></li>
+              {state.detectSwitches && <li data-ready={state.scoreRecovery?.stages.sideSwitch.status === "complete" || undefined}><strong>Side-switch predictions</strong><span>{state.scoreRecovery?.stages.sideSwitch.status === "complete" ? "Side-switch check complete" : "Side-switch predictions are incomplete"}</span></li>}
+              {state.cleanupAvailable && <li data-ready={state.suppressionPending === 0 || undefined}><strong>Automatic cleanup</strong><span>{state.suppressionPending === 0 ? "Every suggestion reviewed" : `${state.suppressionPending} flagged ${state.suppressionPending === 1 ? "suggestion awaits" : "suggestions await"} review`}</span></li>}
               <li data-ready><strong>Final ranges</strong><span>{state.included.length} clips, {state.excludedRanges.length} excluded {state.excludedRanges.length === 1 ? "section" : "sections"}</span></li>
             </ul>
             {(state.remaining > 0 || state.serveReview > 0 || state.suppressionPending > 0 || state.needsSource) && <p>You can still prepare any available output. MP4 alone requires the matching source. Unresolved items remain in the saved review.</p>}
           </section>
           {state.exportKind === "video" && (
             <>
-              <label className="td-check-row"><input type="checkbox" checked={state.includeScore} disabled={!state.scoreEnabled} onChange={(event) => state.setIncludeScore(event.currentTarget.checked)} /><span><strong>Render score on final video</strong><small>Available after the serve and side markers are checked.</small></span></label>
-              {state.scoreEnabled && state.includeScore && (
+              <label className="td-check-row"><input type="checkbox" checked={state.renderScoreOnFinalVideo} disabled={!state.scoreEnabled} onChange={(event) => state.setRenderScoreOnFinalVideo(event.currentTarget.checked)} /><span><strong>Render score on final video</strong><small>Available after the serve and side markers are checked.</small></span></label>
+              {state.scoreEnabled && state.renderScoreOnFinalVideo && (
                 <ScoreVisibilitySelect fade={state.fadeScoreOverlay} onChange={state.setFadeScoreOverlay} />
               )}
               <p className="td-privacy-line">The browser uses the original local video. Nothing is uploaded.</p>
@@ -2659,6 +2830,7 @@ function RallyDeskTimeline({ state }: { state: Prototype }) {
               aria-label={`Side switch at ${formatPreciseTime(marker.timestamp)}`}
             >⇄</button>
           ))}
+          {state.selected && inRow((state.selected.start + state.selected.end) / 2) && <span className="rw-list-marker" role="img" aria-label="Selected rally location" data-rally-location={state.selected.id} style={{ left: `${timelinePercent((state.selected.start + state.selected.end) / 2 - start, duration)}%` }} />}
           {playheadInRow && <span className="rd-timeline-playhead" style={{ left: `${timelinePercent(state.playhead - start, duration)}%` }} />}
         </div>
         <div className="rd-timeline-times"><span>{formatTime(start)}</span><span>{formatTime((start + end) / 2)}</span><span>{formatTime(end)}</span></div>
@@ -2695,7 +2867,7 @@ function RallyDeskSettingsModal({
     <div className="rd-settings-backdrop" role="presentation" onMouseDown={(event) => {
       if (event.target === event.currentTarget) onClose();
     }}>
-      <section className="rd-settings-dialog" role="dialog" aria-modal="true" aria-labelledby="rd-settings-title">
+      <section className="rd-settings-dialog" data-tour="rw-settings" role="dialog" aria-modal="true" aria-labelledby="rd-settings-title">
         <header>
           <div><p className="td-kicker">Final cut settings</p><h2 id="rd-settings-title">Fine-tune final cut</h2></div>
           <button type="button" onClick={onClose} aria-label="Close final cut settings">×</button>
@@ -2708,9 +2880,9 @@ function RallyDeskSettingsModal({
   );
 }
 
-function useRallyDeskShortcuts(state: Prototype, settingsOpen: boolean) {
-  const reviewCategory = useRef<ReviewItem["kind"] | null>(null);
-  useEffect(() => { reviewCategory.current = null; }, [state.selectedProjectId]);
+function useRallyDeskShortcuts(state: Prototype, settingsOpen: boolean, rallyNextReviewButton?: RefObject<HTMLButtonElement | null>) {
+  const reviewCursor = useRef<{ item: ReviewItem; seekRequest: number } | null>(null);
+  useEffect(() => { reviewCursor.current = null; }, [state.selectedProjectId]);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target instanceof Element ? event.target : null;
@@ -2744,6 +2916,7 @@ function useRallyDeskShortcuts(state: Prototype, settingsOpen: boolean) {
         case "far":
           if (state.scoreEnabled && state.selectedScoreMarker)
             state.updateScoreMarkerSide(state.selectedScoreMarker.id, action);
+          else if (state.scoreEnabled && state.selected) state.setRallyServe(state.selected.id, action);
           break;
         case "keep": state.setCurrentRallyIncluded(true); break;
         case "remove": state.setCurrentRallyIncluded(false); break;
@@ -2777,12 +2950,17 @@ function useRallyDeskShortcuts(state: Prototype, settingsOpen: boolean) {
           break;
         case "faster":
         case "slower": {
-          const index = PLAYBACK_RATES.indexOf(state.playbackRate);
-          state.setPlaybackRate(PLAYBACK_RATES[Math.max(0, Math.min(PLAYBACK_RATES.length - 1,
+          const rates = [...new Set<number>([...PLAYBACK_RATES, state.playbackRate])].sort((a, b) => a - b);
+          const index = rates.indexOf(state.playbackRate);
+          state.setPlaybackRate(rates[Math.max(0, Math.min(rates.length - 1,
             index + (action === "faster" ? 1 : -1)))]);
           break;
         }
         case "review": {
+          if (rallyNextReviewButton) {
+            rallyNextReviewButton.current?.click();
+            break;
+          }
           const items: ReviewItem[] = state.clips.flatMap((clip) => {
             const kind = state.suppressionReviewIds.has(clip.id) ? "cleanup"
               : state.reviewClipIds.has(clip.id) ? "clip" : null;
@@ -2791,9 +2969,11 @@ function useRallyDeskShortcuts(state: Prototype, settingsOpen: boolean) {
           if (state.scoreEnabled) items.push(...state.activeScoreMarkers
             .filter((marker) => marker.side === "review")
             .map((marker): ReviewItem => ({ kind: "serve", id: marker.id, time: marker.timestamp })));
-          const next = nextReviewItem(items, reviewCategory.current, state.playhead,
-            reviewCategory.current === "serve" ? state.selectedScoreMarkerId : state.selectedId);
-          reviewCategory.current = next?.kind ?? null;
+          // A manual seek or another navigation action starts again at the playhead.
+          const current = reviewCursor.current?.seekRequest === state.seekRequest
+            ? reviewCursor.current.item : null;
+          const next = nextReviewItem(items, current, state.playhead);
+          reviewCursor.current = next ? { item: next, seekRequest: state.seekRequest + 1 } : null;
           if (next) {
             state.setFinalPreview(false);
             state.setPlaying(false);
@@ -2816,20 +2996,63 @@ export function RallyDesk({
   review: ReadyDesignReview;
   onDeleteProject?: () => void;
 }) {
-  const state = usePrototype(review, "review", false, true);
+  const [workspace, setWorkspace] = useState<"rallies" | "editor">(() => {
+    try { return window.localStorage.getItem("volleysplice:review-workspace") === "editor" ? "editor" : "rallies"; }
+    catch { return "rallies"; }
+  });
+  const state = usePrototype(review, "review", false, workspace === "editor");
+  function changeWorkspace(next: "rallies" | "editor") {
+    if (state.selected) state.selectClip(state.selected.id);
+    state.setPlaying(false);
+    setWorkspace(next);
+    state.setStage("review");
+    try { window.localStorage.setItem("volleysplice:review-workspace", next); } catch { /* Session choice still works. */ }
+  }
   const [settingsOpen, setSettingsOpen] = useState(false);
-  useRallyDeskShortcuts(state, settingsOpen);
+  const [tourActive, setTourActive] = useState(false);
+  const [tourRestartToken, setTourRestartToken] = useState(0);
+  const [tourView, setTourView] = useState<RalliesTourView | null>(null);
+  function handleTourActive(active: boolean) {
+    setTourActive(active);
+    if (!active) setTourView(null);
+  }
+  function navigateTour(destination: RalliesTourDestination) {
+    state.setPlaying(false);
+    setSettingsOpen(destination === "settings");
+    setWorkspace(destination === "editor" ? "editor" : "rallies");
+    state.setStage(destination === "export" ? "deliver" : "review");
+    setTourView(destination === "browse" || destination === "add" || destination === "edit" ? destination : "review");
+  }
+  const rallyNextReviewButton = useRef<HTMLButtonElement>(null);
+  useRallyDeskShortcuts(state, settingsOpen || tourActive, workspace === "rallies" ? rallyNextReviewButton : undefined);
   const layoutPreferences = useWorkspaceLayout();
+  function resizeRalliesSidebar(width: number | undefined) {
+    layoutPreferences.onLayoutChange(current => {
+      const next = { ...current };
+      if (width === undefined) delete next.rallies;
+      else next.rallies = width;
+      return next;
+    });
+  }
   return (
-    <main className="taste-root taste-rally-desk" data-theme={state.dark ? "dark" : "light"}>
+    <main className={`taste-root taste-rally-desk ${workspace === "rallies" && state.stage === "review" ? "is-rallies-workspace" : ""}`} data-theme={state.dark ? "dark" : "light"}>
       <header className="rd-topbar" data-review={state.stage === "review" || undefined}>
         <Brand logo />
         {state.stage === "review" && <RallyDeskProjectSelector state={state} className="rd-topbar-project" onDeleteProject={onDeleteProject} />}
-        <StageButtons state={state} editorOnly />
-        {state.stage === "review" && <ReviewSummary state={state} reviewActions onOpenSettings={() => setSettingsOpen(true)} />}
-        <AppMenu projectName={state.projectName} onResetProject={state.resetProjectChanges} dark={state.dark} onToggleTheme={() => state.setDark(!state.dark)} onResetLayout={() => layoutPreferences.onLayoutChange({})} />
+        <nav className="rw-workspace-tabs" aria-label="VolleySplice workflow">
+          <button type="button" aria-current={state.stage === "review" && workspace === "rallies" ? "page" : undefined} onClick={() => changeWorkspace("rallies")}>Rallies</button>
+          <button type="button" data-tour="rw-editor-tab" aria-current={state.stage === "review" && workspace === "editor" ? "page" : undefined} onClick={() => changeWorkspace("editor")}>Editor</button>
+          <button type="button" data-tour="rw-export-tab" aria-current={state.stage === "deliver" ? "page" : undefined} onClick={() => state.setStage("deliver")}>Export</button>
+        </nav>
+        {state.stage === "review" && workspace === "editor" && <ReviewSummary state={state} reviewActions onOpenSettings={() => setSettingsOpen(true)} />}
+        {state.stage === "review" && workspace === "rallies" && <div className="rw-top-actions"><button type="button" aria-label="Final cut settings" onClick={() => setSettingsOpen(true)}>Settings</button></div>}
+        <AppMenu projectName={state.projectName} onResetProject={state.resetProjectChanges} dark={state.dark} onToggleTheme={() => state.setDark(!state.dark)} onResetLayout={() => layoutPreferences.onLayoutChange({})} onRestartTour={() => setTourRestartToken(token => token + 1)} />
       </header>
-      {state.stage === "review" ? (
+      {state.draftSaveFailed && <p className="rd-storage-alert" role="alert">{state.storageMessage}</p>}
+      <ScoreRecoveryNotice state={state} />
+      {state.stage === "review" && workspace === "rallies" ? (
+        <RallyReviewWorkspace state={state} tourView={tourView} sidebarWidth={layoutPreferences.savedLayout.rallies} onSidebarWidthChange={resizeRalliesSidebar} nextReviewButtonRef={rallyNextReviewButton} renderVideo={range => <VideoStage state={state} rally playbackRange={range} />} renderTimeline={() => <RallyDeskTimeline state={state} />} />
+      ) : state.stage === "review" ? (
         <ResizableWorkspace
           {...layoutPreferences}
           ledger={<><RallyDeskEventRail state={state} /><RallyDeskClipRegister state={state} /></>}
@@ -2848,7 +3071,7 @@ export function RallyDesk({
       )}
       <HelpDrawer state={state} />
       {settingsOpen && <RallyDeskSettingsModal state={state} onClose={() => setSettingsOpen(false)} />}
-      {state.stage === "review" && <RallyDeskGuidedTour />}
+      <RalliesGuidedTour hasRallies={state.clips.length > 0} scoreEnabled={state.scoreEnabled} sourceAvailable={state.playbackAvailable} restartToken={tourRestartToken} onNavigate={navigateTour} onActiveChange={handleTourActive} />
     </main>
   );
 }

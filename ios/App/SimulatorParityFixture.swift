@@ -3,12 +3,71 @@ import Foundation
 
 /// Synthetic editor interaction fixture, NOT model predictions or inference parity
 /// evidence. Media is the Android overlay test's 1-second MP4 repeated to 20s by
-/// stream copy. Only the explicit UI-test launch argument enables this in Simulator.
+/// stream copy. Explicit debug launch arguments enable it in Simulator or on a
+/// physical test device. Production projects and source recordings are untouched.
 @MainActor enum SimulatorParityFixture {
     private static var opened = false
+    nonisolated static var initialStage: EditorStage {
+        #if DEBUG
+        let prefix = "--parity-stage="
+        if let arg = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix(prefix) }) {
+            switch String(arg.dropFirst(prefix.count)).lowercased() {
+            case "editor": return .editor
+            case "export": return .export
+            default: return .rallies
+            }
+        }
+        #endif
+        return .rallies
+    }
+    nonisolated static var openSettingsOnLaunch: Bool {
+        #if DEBUG
+        return ProcessInfo.processInfo.arguments.contains("--parity-settings")
+        #else
+        return false
+        #endif
+    }
+    nonisolated static func prepareLaunchDefaultsIfRequested() {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--parity-skip-tour") {
+            UserDefaults.standard.set("dismissed", forKey: GuidedTourStore.key)
+        }
+        #endif
+    }
+    nonisolated static var readyMarkerName: String? {
+        #if DEBUG
+        let prefix = "--parity-ready-marker="
+        guard let arg = ProcessInfo.processInfo.arguments.first(where: { $0.hasPrefix(prefix) }) else { return nil }
+        let raw = String(arg.dropFirst(prefix.count))
+        let safe = raw.filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "." }
+        return safe.isEmpty ? nil : safe
+        #else
+        return nil
+        #endif
+    }
+    private static func writeReadyMarkerIfRequested(_ state: String) async {
+        #if DEBUG
+        guard let name = readyMarkerName else { return }
+        try? await Task.sleep(for: .milliseconds(500))
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: caches, withIntermediateDirectories: true)
+        let url = caches.appendingPathComponent(name)
+        try? Data((state + "\n").utf8).write(to: url, options: .atomic)
+        #endif
+    }
     static func openIfRequested(_ model: WorkspaceModel) async {
-        #if DEBUG && targetEnvironment(simulator)
-        guard !opened, ProcessInfo.processInfo.arguments.contains("--parity-editor") else { return }
+        #if DEBUG
+        let arguments = ProcessInfo.processInfo.arguments
+        #if targetEnvironment(simulator)
+        let requested = arguments.contains("--parity-editor") || arguments.contains("--device-ui-fixture")
+        #else
+        let requested = arguments.contains("--device-ui-fixture")
+        #endif
+        guard !opened else { return }
+        guard requested else {
+            await writeReadyMarkerIfRequested("setup")
+            return
+        }
         opened = true
         do {
             guard let bundledSource = Bundle.main.url(forResource: "ios-editor-fixture", withExtension: "mp4") else {
@@ -42,7 +101,14 @@ import Foundation
                     model.queue.remove(job.id)
                 }
             }
-            let prepared = try await ProjectPersistence.prepare(fixture, to: model.projectURL(fixture))
+            let destination = model.projectURL(fixture)
+            if FileManager.default.fileExists(atPath: destination.path) {
+                let existing = try ProjectDocument.load(from: destination)
+                guard existing.feedback?["syntheticUIFixture"]?.bool == true else {
+                    throw ProjectError.invalid("Reserved UI fixture destination contains a non-fixture project")
+                }
+            }
+            let prepared = try await ProjectPersistence.prepare(fixture, to: destination)
             let project = try ProjectPersistence.publish(prepared)
             model.player.pause()
             model.project = project; model.source = source; model.media = media
@@ -58,11 +124,15 @@ import Foundation
                 try await model.queue.enqueue(ProcessingJob(id: id, kind: .videoExport, projectId: project.id,
                     sourceName: project.sourceName, sourceFingerprint: "sampled-sha256-v1:synthetic-queue"), snapshot: project)
             }
-        } catch { model.error = "Synthetic editor fixture failed: \(error.localizedDescription)" }
+            await writeReadyMarkerIfRequested("editor")
+        } catch {
+            model.error = "Synthetic editor fixture failed: \(error.localizedDescription)"
+            await writeReadyMarkerIfRequested("error")
+        }
         #endif
     }
 
-    #if DEBUG && targetEnvironment(simulator)
+    #if DEBUG
     private static func document() throws -> ProjectDocument {
         let cuts: [EditableCut] = [
             .init(id: "R001", coreStartMs: 1_000, coreEndMs: 2_500, keepStartMs: 500, keepEndMs: 3_000),

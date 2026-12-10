@@ -8,6 +8,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NativeProjectStoreTest {
+    @Test fun legacyProjectsRetainTheirDraftIdentityWithoutAnImportNamespace() {
+        val original = readyProject()
+        val legacy = NativeProjectStore.encode(original).apply {
+            put("version", 12)
+            remove("draftNamespace")
+        }
+        val restored = requireNotNull(NativeProjectStore.decode(legacy))
+        assertEquals(null, restored.draftNamespace)
+        assertEquals(original.editorSeed()!!.sourceRevision, restored.editorSeed()!!.sourceRevision)
+    }
     @Test
     fun oldVisualOutputRemainsEditableButCannotSatisfyNewAnalysis() {
         val saved = readyProject()
@@ -86,7 +96,7 @@ class NativeProjectStoreTest {
             "match.mp4", "recording-044.mp4", "beach-source-01.mp4",
             "beach-source-02.mp4", "indoor-source-07.mp4", "",
         )) {
-            val inferred = AnalysisEngine.inferRoi(filename)
+            val inferred = AnalysisTypes.Roi.fullFrame()
             val project = NativeProjectStore.newQueued(source.copy(name = filename), media)
             assertEquals(AnalysisTypes.Roi(0.0, 0.0, 1.0, 1.0, "Full frame"), inferred)
             assertEquals(inferred, project.roi)
@@ -152,7 +162,7 @@ class NativeProjectStoreTest {
     @Test
     fun newRecoverySeedsPreserveCroppedAndFullFrameGeometry() {
         val saved = readyProject()
-        for (roi in listOf(saved.roi, AnalysisEngine.inferRoi(saved.source.name))) {
+        for (roi in listOf(saved.roi, AnalysisTypes.Roi.fullFrame())) {
             val seed = requireNotNull(saved.copy(roi = roi).editorSeed())
             val recovered = NativeProjectStore.fromSeed(seed, saved.source, saved.media)
             val candidate = NativeProjectStore.newQueued(saved.source, saved.media, roi, rallyModelId = saved.modelId)
@@ -456,6 +466,33 @@ class NativeProjectStoreTest {
             null,
             NativeProjectStore.replacementMismatch(project, replacement, project.media),
         )
+    }
+
+    @Test
+    fun absentAudioMimeMatchesAcrossSavedAndImportedRepresentations() {
+        for (savedMime in listOf(null, "")) {
+            val media = AnalysisTypes.MediaInfo(12.5, 1920, 1080, 0, "video/avc", savedMime)
+            val project = readyProject().copy(media = media)
+            val persisted = requireNotNull(NativeProjectStore.decode(NativeProjectStore.encode(project)))
+            for (original in listOf(project, persisted)) {
+                for (replacementMime in listOf(null, "")) {
+                    val replacementMedia = AnalysisTypes.MediaInfo(12.5, 1920, 1080, 0, "video/avc", replacementMime)
+                    assertEquals(null, NativeProjectStore.replacementMismatch(original, source, replacementMedia))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun absentAudioDoesNotMatchAddedRemovedOrDifferentAudioCodecs() {
+        val mimes = listOf(null, "", "audio/mp4a-latm", "audio/opus")
+        for (savedMime in mimes) for (replacementMime in mimes) {
+            if (savedMime.orEmpty() == replacementMime.orEmpty()) continue
+            val project = readyProject().copy(media = AnalysisTypes.MediaInfo(12.5, 1920, 1080, 0, "video/avc", savedMime))
+            val replacementMedia = AnalysisTypes.MediaInfo(12.5, 1920, 1080, 0, "video/avc", replacementMime)
+            assertEquals("That file has a different audio track from the original recording.",
+                NativeProjectStore.replacementMismatch(project, source, replacementMedia))
+        }
     }
 
     @Test
